@@ -1242,6 +1242,28 @@ function removeSpinnerStyle() {
 function EnhanceButton() {
   const t = usePluginI18n(ID)
   const btnRef = useRef(null)
+
+  // Portal shell only: the mic lives inside the controls group, where the host
+  // exposes no composer slot. Move this trigger's node to the mic's right and
+  // keep it there across re-renders; classic leaves the slot's own position.
+  useLayoutEffect(() => {
+    if (document.documentElement.dataset.shell !== 'portal') return
+    const anchor = btnRef.current?.closest?.('[data-prompt-enhancer-anchor]')
+    if (!anchor) return
+    const trailing = anchor.closest('[data-slot="composer-trailing-actions"]')
+    const footer = trailing?.querySelector('[data-slot="composer-footer-controls"]')
+    const mic = footer?.firstElementChild
+    if (!footer || !mic) return
+    const place = () => {
+      if (anchor.parentElement !== footer || anchor.previousElementSibling !== mic) {
+        footer.insertBefore(anchor, mic.nextSibling)
+      }
+    }
+    place()
+    const mo = new MutationObserver(place)
+    mo.observe(footer, { childList: true })
+    return () => mo.disconnect()
+  }, [])
   // Phase is per-composer: React state drives THIS instance's render only;
   // the authoritative copy lives in stateByEditor (keyed by editor node) so
   // runEnhance/revert/MutationObserver can read/update it outside React.
@@ -1503,6 +1525,7 @@ function EnhanceButton() {
         key: 'trigger',
         asChild: true,
         children: jsx('span', {
+          'data-prompt-enhancer-anchor': '',
           onPointerDownCapture: (e) => { metaGesture.current = Boolean(e.metaKey || e.ctrlKey) },
           onKeyDownCapture: (e) => { metaGesture.current = Boolean(e.metaKey || e.ctrlKey) },
           style: { display: 'inline-flex' },
