@@ -71,18 +71,20 @@ export const Fragment = 'Fragment'
 const EXPORTS = `
 export const __test = {
   normalizePin, loadPin, setPinnedModel, saveModel, persistModel, readPersistedModel,
-  pinComplete, snapshotPin, isContractReject, callGatewayWithRetry, cleanRepair,
+  pinComplete, snapshotPin, isContractReject, isHardQuotaOrFatal, isRateLimited, formatErrorDetail,
+  callGatewayWithRetry, cleanRepair, stripFence,
   stripWrappingQuotes, looksTruncated, outputCapFor, maxTokensFor, profileScope,
-  repairDriftOk, chipsPreserved, REPAIR_PREFIX_RE,
+  repairDriftOk, chipsPreserved, maskProtectedTokens, unmaskProtectedTokens, proseLengthWithoutChips,
+  REPAIR_PREFIX_RE, isPureEnglishDraft, fetchSessionMessages,
   cleanEnhance, enhanceTokensOk, slashCommandOf, slashReferencesOf, extractGlossary, buildContextBlock, ENHANCE_PREFIX_RE,
-  runEnhance, applyPending, resolveSessionId,
+  runEnhance, runRepairOnly, revert, applyPending, resolveSessionId,
   enhanceKeybindContributions, triggerFocusedEnhance,
   hostRef: host,
   setStorage: (s) => { storageApi = s },
   setRest: (fn) => { restApi = fn },
   setKeepLocalOnly: (v) => { keepLocalOnly = v },
   getPinned: () => pinnedModel,
-  setHostRejectsPin: (v) => { hostRejectsPin = v },
+  setSplitTasks: (v) => { splitTasks = v },
   setHostRejectsProfile: (v) => { hostRejectsProfile = v }
 }
 `
@@ -130,7 +132,7 @@ test('T2: 固定值整条落盘，取消固定后清空记录', () => {
   assert.deepEqual(JSON.parse(storage.data['enhanceModel']), { enabled: false, provider: '', model: '' })
 })
 
-test('T3: 选模型写的是 auxiliary 配置（两个任务一起写），不是请求参数', async () => {
+await testAsync('T3: 选模型写的是 auxiliary 配置（两个任务一起写），不是请求参数', async () => {
   const calls = []
   T.setRest(async (path, opts) => { calls.push({ path, opts }); return { ok: true } })
   T.setKeepLocalOnly(false)
@@ -141,7 +143,7 @@ test('T3: 选模型写的是 auxiliary 配置（两个任务一起写），不�
   assert.equal(T.getPinned().model, 'm1', '显示层同步记录')
 })
 
-test('T4: 写配置失败 → 回滚显示（不留假承诺）', async () => {
+await testAsync('T4: 写配置失败 → 回滚显示（不留假承诺）', async () => {
   T.setRest(async () => { throw new Error('backend half missing') })
   T.setKeepLocalOnly(false)
   T.setPinnedModel({ enabled: false, provider: '', model: '' })
@@ -153,13 +155,16 @@ test('T4: 写配置失败 → 回滚显示（不留假承诺）', async () => {
 })
 
 // ── 请求侧 ───────────────────────────────────────────────────────────────
-test('T6: 输出上限按输入自适应（800 下限 / 2000 上限），max_tokens 跟得上', () => {
-  assert.equal(T.outputCapFor(300), 800)
-  assert.equal(T.outputCapFor(2000), 1200)
-  assert.equal(T.outputCapFor(5000), 2000)
+test('T6: 输出上限按输入自适应（短草稿收紧 / 中草稿 800 / 长草稿 1.1x 至 3000），max_tokens 跟得上', () => {
+  assert.equal(T.outputCapFor(50), 400, '极短草稿收紧下限防注水')
+  assert.equal(T.outputCapFor(150), 450, '短草稿按 3x 缩放')
+  assert.equal(T.outputCapFor(300), 800, '中草稿维持 800')
+  assert.equal(T.outputCapFor(2000), 2200, '长草稿 1.1x 防强迫压缩丢约束')
+  assert.equal(T.outputCapFor(5000), 3000, '天花板 3000')
   assert.equal(T.maxTokensFor(800), 2048)
-  assert.equal(T.maxTokensFor(2000), 4000)
-  assert.ok(T.maxTokensFor(2000) <= 4096)
+  assert.equal(T.maxTokensFor(2200), 4400)
+  assert.equal(T.maxTokensFor(3000), 6000)
+  assert.ok(T.maxTokensFor(3000) <= 6144)
 })
 
 test('T7: profile 作用域只在有值时才带', () => {
@@ -168,23 +173,24 @@ test('T7: profile 作用域只在有值时才带', () => {
   assert.deepEqual(T.profileScope(' qiaomenren '), { profile: 'qiaomenren' })
 })
 
-test('T8: 宿主契约拒收 → 剥掉 pin 重发裸请求，并记住本次运行', async () => {
-  const calls = []
+await testAsync('T8: 瞬时 429 退避重试后成功（与硬配额区分）', async () => {
+  let n = 0
   const gw = {
-    request: async (_method, req) => {
-      calls.push({ ...req })
-      if (req.provider) throw new Error('Extra inputs are not permitted: provider')
+    request: async () => {
+      n += 1
+      if (n === 1) throw new Error('Error code: 429 rate_limit_error')
       return { text: 'ok' }
     }
   }
-  T.setHostRejectsPin(false)
-  const res = await T.callGatewayWithRetry(gw, { instructions: 'x', input: 'y', provider: 'p', model: 'm', session_id: 'S1' }, null, () => false)
-  assert.equal(res.text, 'ok')
-  assert.equal(calls.length, 2, '必须先带 pin 试一次、再裸发一次')
-  assert.equal(calls[1].provider, undefined)
-  assert.equal(calls[1].model, undefined)
-  assert.equal(calls[1].session_id, undefined, '降级请求必须连 session_id 一起去掉')
-  assert.ok(T.getPinned().enabled, '固定记录仍在（只是这次回落）')
+  const origSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn) => origSetTimeout(fn, 1)
+  try {
+    const res = await T.callGatewayWithRetry(gw, { instructions: 'x', input: 'y' }, null, () => false)
+    assert.equal(res.text, 'ok')
+    assert.equal(n, 2, '瞬时 429 应重试一次并成功')
+  } finally {
+    globalThis.setTimeout = origSetTimeout
+  }
 })
 
 await testAsync('T9: 取消后不再重试（isCancelled 生效）', async () => {
@@ -383,14 +389,16 @@ await testAsync('T20: ⇧ 点击——上文只进 system 半，草稿仍是唯�
   assert.equal(enhance.params.input, draft, '草稿仍然是唯一 user 消息，不被上文污染')
 })
 
-await testAsync('T21: 增强结果丢引用标记 → 不写回草稿', async () => {
+await testAsync('T21: 含 @file 草稿走占位符掩码修复；增强结果丢引用标记 → 不写回草稿', async () => {
   const draft = '@file:src/app.tsx 给这个组件加 loading'
   const { calls, draft: now } = fakeComposer(T.hostRef, { draft, enhanceOut: '给这个组件加 loading' })
   await T.runEnhance(fakeBtn(), () => {}, null, undefined)
   assert.equal(now(), draft, '草稿保持原样（拒绝写回）')
   const oneShots = calls.filter((c) => c.method === 'llm.oneshot')
-  assert.equal(oneShots.length, 1, '含引用的草稿跳过修复，只发增强请求')
-  assert.ok(/额外硬性约束/.test(oneShots[0].params.instructions), '引用齐备时仍注入保真条款')
+  assert.equal(oneShots.length, 2, '含足够正文的 @file 草稿经占位符掩码进入修复，再增强')
+  assert.ok(oneShots[0].params.input.includes('⟪REF_1⟫'), '修复输入已掩码 @file 引用')
+  assert.ok(!oneShots[0].params.input.includes('@file:src/app.tsx'), '修复模型看不到原始路径')
+  assert.ok(/额外硬性约束/.test(oneShots[1].params.instructions), '增强步骤仍注入保真条款')
 })
 
 // 验收缺口补的两条之一：纯 /命令 草稿必须收到「保留 /命令」的约束，
@@ -501,6 +509,166 @@ test('S1: keybinds 贡献载荷——三个动作全部空默认（用户自绑�
 test('S2: 触发在无 DOM 环境安全 no-op（旧宿主/测试进程不炸）', () => {
   T.triggerFocusedEnhance() // node 里没有 document——不抛即过
   T.triggerFocusedEnhance({ altKey: true }) // 变体同样安全
+})
+
+test('S1b: keybinds 支持第 4 个动作 enhanceRaw（仅增强跳过修复）', () => {
+  const ks = T.enhanceKeybindContributions({
+    enhance: '增强提示词', repairOnly: '仅修复输入', enhanceContext: '增强并附上一轮上下文', enhanceRaw: '仅增强（跳过修复）'
+  })
+  assert.deepEqual(ks.map((k) => k.id), [
+    'prompt-enhancer.enhance', 'prompt-enhancer.repairOnly', 'prompt-enhancer.enhanceContext', 'prompt-enhancer.enhanceRaw'
+  ])
+})
+
+// ── v2.7.0 迭代优化新增测试 ────────────────────────────────────────────────
+await testAsync('T28: 硬配额耗尽不触发 429 重试、共享模型第一步早停、提取内层可读错误', async () => {
+  const quotaErr = new Error(
+    "one-shot generation failed: Error code: 429 - {'error': {'code': 'insufficient_quota', 'message': 'WorkBuddy: 您的使用量已超出频率限制，将在 22:13 重置', 'type': 'rate_limit_error'}}"
+  )
+  assert.equal(T.isHardQuotaOrFatal(quotaErr), true)
+  assert.equal(T.isRateLimited(quotaErr), false, '硬配额耗尽不得当成瞬时 429 重试')
+  assert.equal(T.isRateLimited(new Error('Error code: 429 rate limit exceeded')), true, '普通瞬时 429 仍然重试')
+  assert.equal(T.formatErrorDetail(quotaErr), 'WorkBuddy: 您的使用量已超出频率限制，将在 22:13 重置')
+
+  let reqCount = 0
+  const notifications = []
+  T.hostRef.notify = (n) => notifications.push(n)
+  T.hostRef.state.activeSessionId.get = () => 's1'
+  T.hostRef.getGateway = () => ({
+    request: async (method) => {
+      if (method === 'session.history') return { messages: [] }
+      reqCount++
+      throw quotaErr
+    }
+  })
+  T.hostRef.composer = { getDraft: async () => '把今天的会议纪要整理一下发给我', setDraft: async () => true }
+  T.setSplitTasks(null)
+  await T.runEnhance(fakeBtn(), () => {}, null, undefined)
+  assert.equal(reqCount, 1, '共享模型遇到硬配额在 step 1 即早停，不再白发重试和 step 2')
+  assert.ok(notifications.some((n) => n.kind === 'error'), '向用户弹错误提示')
+
+  // runRepairOnly 遇到致命错误也应报 error 而不是“未发现需要修复”
+  notifications.length = 0
+  reqCount = 0
+  await T.runRepairOnly(fakeBtn(), () => {}, null)
+  assert.equal(reqCount, 1)
+  assert.ok(notifications.some((n) => n.kind === 'error'), '仅修复遇到硬配额应报 error')
+  T.hostRef.notify = () => {}
+})
+
+await testAsync('T29: 新建会话 sessionId === "new" 跳过 session.history 请求', async () => {
+  let historyCalls = 0
+  T.hostRef.getGateway = () => ({
+    request: async (method) => {
+      if (method === 'session.history') historyCalls++
+      return { messages: [] }
+    }
+  })
+  const msgs = await T.fetchSessionMessages('new')
+  assert.deepEqual(msgs, [])
+  assert.equal(historyCalls, 0, 'new 会话不得发必然 not_found 的 history RPC')
+})
+
+test('T30: 嵌套引号不被误剥 & 代码围栏剥离与多块保护', () => {
+  assert.equal(T.stripWrappingQuotes('「方案A」优先于「方案B」'), '「方案A」优先于「方案B」', '首尾分属不同引号对不得剥离')
+  assert.equal(T.stripWrappingQuotes('"foo" vs "bar"'), '"foo" vs "bar"', '对称引号内部再出现不得剥离')
+  assert.equal(T.stripWrappingQuotes('「完整包裹「内层」内容」'), '完整包裹「内层」内容', '真正的最外层嵌套引号才剥离')
+  assert.equal(T.stripFence('```\n帮我整理这份报告\n```'), '帮我整理这份报告', '单一外层代码围栏剥离')
+  assert.equal(T.stripFence('```markdown\n标题\n正文\n```'), '标题\n正文')
+  const multi = '```js\na()\n```\n中间文字\n```js\nb()\n```'
+  assert.equal(T.stripFence(multi), multi, '多代码块不得误剥外层围栏')
+  assert.equal(T.cleanEnhance('```\n改写后：「请对比「方案A」与「方案B」」\n```'), '请对比「方案A」与「方案B」')
+})
+
+await testAsync('T31: @file 含空格路径与占位符掩码修复（修好错字且原样还原引用）', async () => {
+  const draft = '@file:"/Users/demo/my doc.md" 帮我看下这个绘画的上下文额度'
+  const { calls, draft: now } = fakeComposer(T.hostRef, {
+    draft,
+    repairOut: '⟪REF_1⟫ 帮我看下这个会话的上下文额度',
+    enhanceOut: '@file:"/Users/demo/my doc.md" 请检查当前会话的上下文额度并列出剩余比例。'
+  })
+  await T.runEnhance(fakeBtn(), () => {}, null, undefined)
+  const oneShots = calls.filter((c) => c.method === 'llm.oneshot')
+  assert.equal(oneShots[0].params.input, '⟪REF_1⟫ 帮我看下这个绘画的上下文额度', '含空格引号路径完整掩码')
+  assert.equal(oneShots[1].params.input, '@file:"/Users/demo/my doc.md" 帮我看下这个会话的上下文额度', '修复还原后再进增强')
+  assert.equal(now(), '@file:"/Users/demo/my doc.md" 请检查当前会话的上下文额度并列出剩余比例。')
+
+  // 模型丢了占位符 → 拒绝修复，用原文继续增强
+  const { calls: calls2 } = fakeComposer(T.hostRef, {
+    draft,
+    repairOut: '帮我看下这个会话的上下文额度',
+    enhanceOut: draft + '。'
+  })
+  await T.runEnhance(fakeBtn(), () => {}, null, undefined)
+  assert.equal(calls2.filter((c) => c.method === 'llm.oneshot')[1].params.input, draft, '占位符丢失时丢弃修复稿')
+})
+
+test('T32: enhanceTokensOk 对 /skill 做边界匹配且校验重复 @chip 计数', () => {
+  assert.ok(!T.enhanceTokensOk('/plan 做个方案', '/planner 做个方案'), '/planner 不得蒙混 /plan')
+  assert.ok(T.enhanceTokensOk('/plan 做个方案', '/plan 帮我列一个分步方案'), '完整 /plan 放行')
+  assert.ok(!T.enhanceTokensOk('对比 @file:a.md 和 @file:a.md 的差异', '看 @file:a.md'), '重复 chip 丢失一个拒绝')
+})
+
+test('T33: 名词表提取中文引号专有名词并跳过代码块噪声', () => {
+  const msgs = [
+    { role: 'user', text: '把「宝藏彬少」和《深度工作》的笔记同步到「飞书工作台」' },
+    { role: 'user', text: '```js\nconst noiseIdentifierOne = fooBarBazQux;\n```' }
+  ]
+  const terms = T.extractGlossary(msgs)
+  assert.ok(terms.includes('宝藏彬少'), '提取中文直角引号专有名词')
+  assert.ok(terms.includes('深度工作'), '提取中文书名号专有名词')
+  assert.ok(terms.includes('飞书工作台'), '提取中文产品/项目名')
+  assert.ok(!terms.includes('noiseIdentifierOne'), '代码块内部变量不挤占名额')
+})
+
+await testAsync('T34: 纯英文草稿追加英文语言锁 & skipRepair 跳过修复直接增强', async () => {
+  const draft = 'Summarize this architecture doc in three bullet points'
+  const { calls, draft: now } = fakeComposer(T.hostRef, {
+    draft,
+    enhanceOut: 'Summarize this architecture doc in 3 concise bullet points.'
+  })
+  await T.runEnhance(fakeBtn(), () => {}, null, { skipRepair: true })
+  const oneShots = calls.filter((c) => c.method === 'llm.oneshot')
+  assert.equal(oneShots.length, 1, 'skipRepair 只发增强请求')
+  assert.equal(oneShots[0].params.task, 'prompt_enhancement')
+  assert.ok(/strictly in English/.test(oneShots[0].params.instructions), '纯英文草稿末尾追加英文锁定')
+  assert.equal(now(), 'Summarize this architecture doc in 3 concise bullet points.')
+})
+
+await testAsync('T35: 增强态下 ⌥+revert 退回已修复版，再点一次退回原始输入', async () => {
+  const orig = '帮我看下这个绘画的上下文额度'
+  const fixed = '帮我看下这个会话的上下文额度'
+  const enhanced = '请帮我查看当前会话的上下文额度，并给出剩余比例。'
+  const { draft: now } = fakeComposer(T.hostRef, { draft: orig, repairOut: fixed, enhanceOut: enhanced })
+  const btn = fakeBtn()
+  const phases = []
+  await T.runEnhance(btn, (p) => phases.push(p), null, undefined)
+  assert.equal(now(), enhanced)
+  assert.equal(phases.at(-1), 'enhanced')
+  // ⌥+revert → 回到已修复版
+  await T.revert(btn, (p) => phases.push(p), { toRepaired: true })
+  assert.equal(now(), fixed, '⌥+revert 退回已修复版')
+  assert.equal(phases.at(-1), 'repaired')
+  // 普通 revert → 回到原始输入
+  await T.revert(btn, (p) => phases.push(p))
+  assert.equal(now(), orig, '再点一次退回原始输入')
+  assert.equal(phases.at(-1), 'idle')
+})
+
+await testAsync('T36: readPersistedModel 检测分步模型配置 split', async () => {
+  T.setRest(async () => ({
+    ok: true,
+    tasks: {
+      prompt_repair: { provider: 'fast', model: 'flash' },
+      prompt_enhancement: { provider: 'strong', model: 'pro' }
+    }
+  }))
+  const res = await T.readPersistedModel()
+  assert.equal(res.split, true)
+  assert.equal(T.snapshotPin().split.repair.model, 'flash')
+  assert.equal(T.snapshotPin().split.enhancement.model, 'pro')
+  T.setSplitTasks(null)
+  T.setRest(null)
 })
 
 // ── 汇总 ──

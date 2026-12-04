@@ -135,15 +135,46 @@ function countOf(text, ch) {
   return text.split(ch).length - 1
 }
 
+function stripFence(text) {
+  const t = String(text ?? '').trim()
+  if (!t.startsWith('```')) return t
+  const lines = t.split(/\r?\n/)
+  if (lines.length < 2 || lines[lines.length - 1].trim() !== '```') return t
+  // Only unwrap when the fence encloses the ENTIRE string: if an inner line is
+  // a closing fence, this is multiple blocks (e.g. ```a``` ... ```b```), not a wrapper.
+  for (let i = 1; i < lines.length - 1; i++) {
+    if (lines[i].trim().startsWith('```')) return t
+  }
+  return lines.slice(1, -1).join('\n').trim()
+}
+
 function stripWrappingQuotes(text) {
   const t = String(text ?? '').trim()
   if (t.length < 2) return t
   for (const [open, close] of QUOTE_PAIRS) {
     if (!t.startsWith(open) || !t.endsWith(close)) continue
-    // Balanced only: `「a「b」` opens twice and closes once, so it is a real
-    // unbalanced fragment, not a wrapper — leave it alone.
-    if (countOf(t, open) !== countOf(t, close)) continue
-    return t.slice(open.length, t.length - close.length).trim()
+    if (open === close) {
+      // Symmetric quotes (" or '): unwrap only when there are no inner occurrences
+      // (so `"foo" vs "bar"` is never stripped to `foo" vs "bar`).
+      if (countOf(t, open) !== 2) continue
+      return t.slice(open.length, t.length - close.length).trim()
+    }
+    // Asymmetric brackets (「」 / “” / ‘’ / 『』): scan nesting depth so
+    // `「方案A」优先于「方案B」` (depth hits 0 before the end) stays intact.
+    let depth = 0
+    let wrapsWhole = true
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i]
+      if (ch === open) depth++
+      else if (ch === close) {
+        depth--
+        if (depth < 0) { wrapsWhole = false; break }
+        if (depth === 0 && i < t.length - 1) { wrapsWhole = false; break }
+      }
+    }
+    if (wrapsWhole && depth === 0) {
+      return t.slice(open.length, t.length - close.length).trim()
+    }
   }
   return t
 }
@@ -171,16 +202,50 @@ function repairDriftOk(original, repaired) {
   return drift <= Math.max(8, Math.ceil(before * REPAIR_MAX_DRIFT_RATIO))
 }
 
-const CHIP_TOKEN_RE = /@(?:file|folder|url|image|tool|line|terminal|session):[^\s，。；、）)】」』]+/g
+const CHIP_TOKEN_RE = /@(?:file|folder|url|image|tool|line|terminal|session):(?:"[^"\n]+"|[^\s，。；、）)】」』]+)/g
 
 // Reference tokens are machine text: a repair that drops or transliterates one
 // breaks the chip on write-back (setDraft re-hydrates them), so every token in
-// the original must survive verbatim.
+// the original must survive verbatim (including duplicate counts).
 function chipsPreserved(original, repaired) {
   const tokens = String(original).match(CHIP_TOKEN_RE) || []
   if (!tokens.length) return true
   const out = String(repaired)
-  return tokens.every((token) => out.includes(token))
+  const expected = new Map()
+  for (const token of tokens) expected.set(token, (expected.get(token) || 0) + 1)
+  for (const [token, need] of expected) {
+    if (countOf(out, token) < need) return false
+  }
+  return true
+}
+
+// Mask @ref chips during repair so drafts that start with `@file:...` plus a
+// long dictated sentence still get typo-fixed without exposing machine paths
+// to the proofreader. Placeholders are short and unambiguous; every placeholder
+// must survive verbatim or the repair is rejected.
+function maskProtectedTokens(text) {
+  const src = String(text ?? '')
+  const map = []
+  const masked = src.replace(CHIP_TOKEN_RE, (match) => {
+    const placeholder = `⟪REF_${map.length + 1}⟫`
+    map.push([placeholder, match])
+    return placeholder
+  })
+  return { masked, map }
+}
+
+function unmaskProtectedTokens(text, map) {
+  if (!map || !map.length) return String(text ?? '')
+  let out = String(text ?? '')
+  for (const [placeholder, original] of map) {
+    if (countOf(out, placeholder) !== 1) return null
+    out = out.replace(placeholder, () => original)
+  }
+  return out
+}
+
+function proseLengthWithoutChips(text) {
+  return String(text ?? '').replace(CHIP_TOKEN_RE, '').trim().length
 }
 
 // The model likes to answer "修复后：……" or wrap the text in quotes. Strip that
@@ -191,11 +256,11 @@ const REPAIR_PREFIX_RE =
   /^(?:以下是(?:修正|修复|校对)(?:后|过的)?的?(?:文本|版本|内容|结果)|(?:修复|修正|校对)后的(?:文本|版本|内容|结果)|(?:修复后|修正后|校对后|已修复|修正版本))[:：]\s*/
 
 function cleanRepair(text) {
-  // Order matters: drop the meta prefix BEFORE unwrapping quotes, otherwise a
-  // quoted payload ("校对后的内容：「引用」") loses its closing quote to the
-  // unwrapper and the write-back ships a broken pair.
-  const raw = String(text ?? '').trim().replace(REPAIR_PREFIX_RE, '')
-  return stripWrappingQuotes(raw).trim()
+  // Order matters: drop the fence & meta prefix BEFORE unwrapping quotes,
+  // otherwise a quoted payload ("校对后的内容：「引用」") loses its closing quote
+  // to the unwrapper and the write-back ships a broken pair.
+  const raw = stripFence(String(text ?? '').trim()).replace(REPAIR_PREFIX_RE, '')
+  return stripWrappingQuotes(stripFence(raw)).trim()
 }
 
 // ── enhance-side guardrails (pure) ────────────────────────────────────────
@@ -229,7 +294,12 @@ function slashReferencesOf(text) {
 function enhanceTokensOk(original, output) {
   if (!chipsPreserved(original, output)) return false
   const out = String(output ?? '')
-  return slashReferencesOf(original).every((token) => out.includes(token))
+  const origRefs = slashReferencesOf(original)
+  if (!origRefs.length) return true
+  // Boundary-aware check via slashReferencesOf so `/plan` is not satisfied by
+  // `/planner` or `a/plan`.
+  const outRefs = new Set(slashReferencesOf(out))
+  return origRefs.every((token) => outRefs.has(token))
 }
 
 // Same "模型给自己加标题" problem as repair, different vocabulary: the enhance
@@ -241,7 +311,14 @@ const ENHANCE_PREFIX_RE =
   /^(?:以下是(?:改写|增强|优化|润色)(?:后|过的)?的?(?:提示词|草稿|文本|版本|内容|结果)|(?:改写|增强|优化|润色)(?:后|过的?)的(?:提示词|草稿|文本|版本|内容|结果)|(?:改写后|增强后|优化后|润色后|改写版本|增强版本))[:：]\s*/
 
 function cleanEnhance(text) {
-  return stripWrappingQuotes(String(text ?? '').trim().replace(ENHANCE_PREFIX_RE, '')).trim()
+  const unfenced = stripFence(String(text ?? '').trim())
+  const withoutPrefix = unfenced.replace(ENHANCE_PREFIX_RE, '').trim()
+  return stripWrappingQuotes(stripFence(withoutPrefix)).trim()
+}
+
+function isPureEnglishDraft(text) {
+  const s = String(text ?? '')
+  return !/[\u4e00-\u9fff]/.test(s) && /[A-Za-z]{3,}/.test(s)
 }
 
 // ── session context, deliberately narrow (pure) ───────────────────────────
@@ -261,6 +338,16 @@ const GLOSSARY_TERM_RE = /[A-Za-z][A-Za-z0-9_.\-/]{2,}/g
 const GLOSSARY_SECRET_RE = /^(?:gh[pousr]_|sk-|xox[abps]-|AKIA|AIza|ya29\.)/i
 const GLOSSARY_HEX_RE = /^(?=[0-9a-f]*\d)[0-9a-f]{8,}$/i
 const GLOSSARY_VERSION_RE = /^v?\d+(?:\.\d+)+$/i
+const GLOSSARY_ZH_QUOTED_RE = /(?:「|『|《|“)([\u4e00-\u9fff][\u4e00-\u9fffA-Za-z0-9·\- ]{1,9})(?:」|』|》|”)/g
+const GLOSSARY_ZH_SKIP = new Set([
+  '这个', '那个', '上面', '下面', '刚才', '方案', '问题', '内容', '结果',
+  '格式', '输出', '输入', '注意', '提示', '说明', '示例', '默认', '当前',
+  '修改', '删除', '新增', '优化', '测试', '修复', '改写', '原文', '草稿'
+])
+
+function stripCodeBlocks(text) {
+  return String(text ?? '').replace(/```[\s\S]*?```/g, ' ')
+}
 
 function looksLikeIdentifier(t) {
   return /[._\-/]/.test(t) || /\d/.test(t) || /[a-z][A-Z]/.test(t) || /^[A-Z]{2,}$/.test(t)
@@ -281,33 +368,44 @@ function glossaryCandidate(raw) {
 }
 
 // The identifier rule alone missed exactly the words dictation breaks worst:
-// Hermes / Obsidian / Rime are ordinary Capitalised words, not identifiers. So a
-// Capitalised word that appears at least twice counts as a proper noun, and the
-// user's own turns are read FIRST — those are the words they will dictate again.
+// Hermes / Obsidian / Rime are ordinary Capitalised words, and Chinese proper
+// nouns (project/product/person names inside 「」/《》/“”) were invisible. Strip
+// fenced code blocks first so stack traces don't crowd out the 30 slots, and
+// read the user's own turns FIRST — those are the words they will dictate again.
 function extractGlossary(messages, limit = GLOSSARY_MAX_TERMS) {
   const list = Array.isArray(messages) ? messages : []
+  const cleaned = list.map((m) => (m && typeof m.text === 'string' ? { role: m.role, text: stripCodeBlocks(m.text) } : null))
   const seen = new Set()
   const out = []
   const caps = new Map()
-  for (const m of list) {
-    if (typeof m?.text !== 'string') continue
+  for (const m of cleaned) {
+    if (!m) continue
     for (const raw of m.text.match(/[A-Z][a-z]{2,}/g) || []) caps.set(raw, (caps.get(raw) || 0) + 1)
   }
+  const addTerm = (term) => {
+    const key = term.toLowerCase()
+    if (seen.has(key)) return false
+    seen.add(key)
+    out.push(term)
+    return out.length >= limit
+  }
   for (const passRole of ['user', 'assistant']) {
-    for (let i = list.length - 1; i >= 0 && out.length < limit; i--) {
-      const m = list[i] || {}
-      if (m.role !== passRole || typeof m.text !== 'string') continue
+    for (let i = cleaned.length - 1; i >= 0 && out.length < limit; i--) {
+      const m = cleaned[i]
+      if (!m || m.role !== passRole) continue
       for (const raw of m.text.match(GLOSSARY_TERM_RE) || []) {
         const term = glossaryCandidate(raw)
         if (!term) continue
         const capitalisedWord = /^[A-Z][a-z]+$/.test(term)
         if (capitalisedWord && (caps.get(term) || 0) < 2) continue
         if (!capitalisedWord && !looksLikeIdentifier(term)) continue
-        const key = term.toLowerCase()
-        if (seen.has(key)) continue
-        seen.add(key)
-        out.push(term)
-        if (out.length >= limit) break
+        if (addTerm(term)) break
+      }
+      if (out.length >= limit) break
+      for (const match of m.text.matchAll(GLOSSARY_ZH_QUOTED_RE)) {
+        const zh = match[1].trim()
+        if (zh.length < 2 || zh.length > 10 || GLOSSARY_ZH_SKIP.has(zh)) continue
+        if (addTerm(zh)) break
       }
     }
   }
@@ -392,11 +490,14 @@ function resolveSessionId(btnEl, getActiveSessionId) {
 // state must be keyed by the editor node, React state drives this instance's
 // render only. Keyed by the editor element: it is the stable anchor per
 // composer (survives button remounts; WeakMap GCs when the composer unmounts).
-const stateByEditor = new WeakMap() // editor → { phase, backup, lastApplied, seq }
+const stateByEditor = new WeakMap() // editor → { phase, backup, repairedDraft, lastApplied, seq, writing, ... }
 function editorState(editor) {
   let s = stateByEditor.get(editor)
   if (!s) {
-    s = { phase: 'idle', backup: '', lastApplied: '', seq: 0, pending: '', pendingBase: '', expected: '' }
+    s = {
+      phase: 'idle', backup: '', repairedDraft: '', lastApplied: '',
+      seq: 0, pending: '', pendingBase: '', expected: '', writing: false
+    }
     stateByEditor.set(editor, s)
   }
   return s
@@ -412,12 +513,15 @@ const LOCALES = {
     menu: {
       statusMainTitle: 'Current: default main model',
       statusPinTitle: 'Current: custom model',
+      statusSplitTitle: 'Current: split per-step models (picking unifies both)',
+      splitValue: (r, e) => `Repair: ${r || 'default'} · Enhance: ${e || 'default'}`,
       reset: 'Reset to default'
     },
     keybinds: {
       enhance: 'Enhance prompt: repair, then rewrite',
       repairOnly: 'Enhance prompt: repair input only',
-      enhanceContext: 'Enhance prompt: with previous turn'
+      enhanceContext: 'Enhance prompt: with previous turn',
+      enhanceRaw: 'Enhance prompt: rewrite only (skip repair)'
     },
     notify: {
       noEditor: 'Composer not found',
@@ -444,12 +548,15 @@ const LOCALES = {
     menu: {
       statusMainTitle: '当前增强：默认主模型',
       statusPinTitle: '当前增强：自定义模型',
+      statusSplitTitle: '当前增强：分步独立配置（选模型将统一覆盖）',
+      splitValue: (r, e) => `修复: ${r || '默认'} · 增强: ${e || '默认'}`,
       reset: '恢复默认'
     },
     keybinds: {
       enhance: '增强提示词：先修复再增强',
       repairOnly: '增强提示词：仅修复输入',
-      enhanceContext: '增强提示词：附上一轮上下文'
+      enhanceContext: '增强提示词：附上一轮上下文',
+      enhanceRaw: '增强提示词：仅增强（跳过修复）'
     },
     notify: {
       noEditor: '未找到输入框',
@@ -476,12 +583,15 @@ const LOCALES = {
     menu: {
       statusMainTitle: '當前增強：預設主模型',
       statusPinTitle: '當前增強：自訂模型',
+      statusSplitTitle: '當前增強：分步獨立設定（選模型將統一覆蓋）',
+      splitValue: (r, e) => `修復: ${r || '預設'} · 增強: ${e || '預設'}`,
       reset: '恢復預設'
     },
     keybinds: {
       enhance: '增強提示詞：先修復再增強',
       repairOnly: '增強提示詞：僅修復輸入',
-      enhanceContext: '增強提示詞：附上一輪上下文'
+      enhanceContext: '增強提示詞：附上一輪上下文',
+      enhanceRaw: '增強提示詞：僅增強（跳過修復）'
     },
     notify: {
       noEditor: '未找到輸入框',
@@ -532,46 +642,44 @@ function focusedComposerButton() {
   return null
 }
 
+const buttonTriggerMap = new WeakMap()
+
 function triggerFocusedEnhance(mods) {
   if (typeof document === 'undefined') return
   const btn = focusedComposerButton()
   if (!btn) return
-  // A synthetic click with the variant's modifier goes through the button's
-  // ONE onClick: phase branches (revert / cancel / apply) come first — the
-  // same single meaning a real ⌥/⇧-click has — and only idle reaches the
-  // variant branch. No second state machine, no divergent semantics.
+  const handler = buttonTriggerMap.get(btn)
+  if (typeof handler === 'function') {
+    handler(mods ?? {})
+    return
+  }
+  // Fallback: synthetic click goes through the button's ONE onClick.
   btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, ...(mods ?? {}) }))
 }
 
 function enhanceKeybindContributions(labels) {
-  return [
+  const specs = [
     { id: `${ID}.enhance`, label: labels.enhance, mods: null },
     { id: `${ID}.repairOnly`, label: labels.repairOnly, mods: { altKey: true } },
     { id: `${ID}.enhanceContext`, label: labels.enhanceContext, mods: { shiftKey: true } }
-  ].map(({ id, label, mods }) => ({
+  ]
+  if (labels.enhanceRaw) {
+    specs.push({ id: `${ID}.enhanceRaw`, label: labels.enhanceRaw, mods: { skipRepair: true } })
+  }
+  return specs.map(({ id, label, mods }) => ({
     id, category: 'composer', defaults: [], label,
     run: () => triggerFocusedEnhance(mods)
   }))
 }
 
 // ── Enhance model pin (⌘+click picker) ────────────────────────────────────
-// Two granularities over one pick, so "just this once" never has to mean
-// "change my default":
-//   once    — memory only, consumed by the next enhancement that actually runs
-//   default — persisted via ctx.storage, shaped { enabled, provider, model }
-//             (v1.4's record; an old bare { provider, model } reads as ON)
-// Precedence: once > default > bare request (auxiliary route). A pin is only
-// used when it is COMPLETE; a half-written record must never look active in the
-// tooltip or the menu.
-//
-// Transport: llm.oneshot carries provider/model only on hosts that have the
-// passthrough (upstream #118430). A host without it rejects those params at the
-// contract (extra="forbid", 4000) BEFORE the handler runs — no tokens spent — so
-// the call retries the same draft bare once, remembers that for the rest of the
-// run, and says so. Degradation instead of a hard error is what keeps this
-// shippable: on an old host the picker is inert, never broken.
+// The model pick is stored in config.yaml (auxiliary.prompt_repair and
+// auxiliary.prompt_enhancement) via the plugin's backend half, and mirrored
+// into plugin-scoped storage so every window renders the same status row.
+// Requests themselves always go out bare (only carrying profile scope).
 let storageApi = null
 let pinnedModel = { enabled: false, provider: '', model: '' }
+let splitTasks = null // { repair: {provider,model}, enhancement: {provider,model} } when configured differently
 let hostRejectsProfile = false
 const pinListeners = new Set()
 const PIN_KEY = 'enhanceModel'
@@ -594,7 +702,7 @@ function pinComplete(pin) {
 }
 
 function snapshotPin() {
-  return { pinned: pinnedModel }
+  return { pinned: pinnedModel, split: splitTasks }
 }
 
 function emitPin() {
@@ -602,9 +710,8 @@ function emitPin() {
   for (const fn of pinListeners) { try { fn(snap) } catch { /* one bad listener must not break the rest */ } }
 }
 
-// One record, always whole. Picking in the menu IS the decision: there is no
-// "this run" scope to reconcile, so the menu never has to explain a second
-// dimension — either a model is pinned or the button follows the main model.
+// One record, always whole. Picking in the menu IS the decision: either a model
+// is pinned (writing both auxiliary tasks) or the button follows the main model.
 function setPinnedModel(patch) {
   pinnedModel = { enabled: false, provider: '', model: '', ...pinnedModel, ...patch }
   try { storageApi?.set(PIN_KEY, pinnedModel) } catch { /* best-effort */ }
@@ -617,8 +724,7 @@ function setPinnedModel(patch) {
 // call. That makes the write immediate (no restart) and independent of host
 // version. A renderer cannot touch config.yaml, so the plugin's Python half does.
 let restApi = null
-// A desktop-only install (no dashboard/) can read/write nothing: keep the local
-// record instead of failing every pick.
+// A desktop-only install (no dashboard/) cannot write config.yaml.
 let keepLocalOnly = true
 
 async function persistModel(provider, model) {
@@ -640,21 +746,37 @@ async function persistModel(provider, model) {
 // routing cannot keep.
 async function saveModel(provider, model) {
   const prev = { ...pinnedModel }
+  const prevSplit = splitTasks
+  splitTasks = null
   setPinnedModel({ enabled: Boolean(provider && model), provider: provider || '', model: model || '' })
   const ok = await persistModel(provider, model)
   if (!ok && !keepLocalOnly) {
     pinnedModel = prev
+    splitTasks = prevSplit
+    try { storageApi?.set(PIN_KEY, pinnedModel) } catch { /* best-effort */ }
     emitPin()
     tNotify('error', 'notify.saveFailed')
+    return false
   }
+  return ok || keepLocalOnly
+}
+
+function taskKey(t) {
+  return t && t.provider && t.model ? `${t.provider}::${t.model}` : ''
 }
 
 async function readPersistedModel() {
   if (typeof restApi !== 'function') return null
   try {
     const res = await restApi('/model')
-    const task = res && res.tasks && res.tasks.prompt_enhancement
-    return task || null
+    const tasks = res && res.tasks
+    if (!tasks) return null
+    const repair = tasks.prompt_repair || { provider: '', model: '' }
+    const enhancement = tasks.prompt_enhancement || { provider: '', model: '' }
+    const split = taskKey(repair) !== taskKey(enhancement)
+    splitTasks = split ? { repair, enhancement } : null
+    emitPin()
+    return { ...enhancement, repair, enhancement, split }
   } catch {
     return null
   }
@@ -675,12 +797,30 @@ function resolveEditor(btnEl) {
 
 const RETRY_DELAYS_MS = [3000, 5000]
 
+// Hard quota exhaustion or auth failures will NOT clear after 3–5 seconds —
+// retrying them just wastes 8–16s and burns extra calls.
+function isHardQuotaOrFatal(err) {
+  const text = `${err?.message ?? ''} ${err?.name ?? ''} ${String(err)}`
+  return /insufficient_quota|out of its allowance|quota.?exceeded|billing|invalid_api_key|authentication|unauthorized|\b40[13]\b/i.test(text)
+}
+
 // Gateway 429 (upstream channel rate limit, e.g. shared aggregator RPM) is
 // transient — the agent's own chat loop survives it via backoff retries, so a
 // one-shot no-retry call failing on the first click looked like a broken
-// plugin. Mirror the same defense here: retry 429 with backoff (3s, 5s).
+// plugin. Mirror the same defense here: retry transient 429 with backoff (3s, 5s),
+// but never retry hard quota exhaustion.
 function isRateLimited(err) {
-  return /429|rate.?limit/i.test(`${err?.message ?? ''} ${err?.name ?? ''} ${String(err)}`)
+  const text = `${err?.message ?? ''} ${err?.name ?? ''} ${String(err)}`
+  return /429|rate.?limit/i.test(text) && !isHardQuotaOrFatal(err)
+}
+
+// Extract the human-readable message from nested JSON / Python-dict gateway
+// errors so the toast shows the actionable reason instead of boilerplate prefix.
+function formatErrorDetail(err, maxLen = 120) {
+  const raw = String(err?.message ?? err ?? '').trim()
+  const nested = raw.match(/['"]message['"]\s*:\s*(['"])((?:\\.|(?!\1).)+)\1/)
+  const msg = (nested ? nested[2].replace(/\\(['"n])/g, (_, c) => (c === 'n' ? ' ' : c)) : raw).trim()
+  return msg.length > maxLen ? `${msg.slice(0, maxLen)}…` : msg
 }
 
 // ── host.composer draft API (hermes-agent #120907) ────────────────────────
@@ -724,16 +864,19 @@ function profileScope(profile) {
   return p && !hostRejectsProfile ? { profile: p } : {}
 }
 
-// Output budget follows the input: a 3000-character draft squeezed into the old
-// fixed 800 lost most of its content. Floor stays at 800 (short drafts shouldn't
-// balloon), ceiling 2000 (beyond that it stops being a prompt and becomes a
-// rewrite), and max_tokens tracks it so the cap is reachable, not truncated.
+// Output budget follows the input: short drafts get a tighter cap so light
+// models don't pad a 40-char note to 800 chars, mid-length drafts stay at 800,
+// and long detailed drafts expand up to 3000 (1.1x) so constraints aren't
+// forcibly compressed away. max_tokens tracks it so the cap is reachable.
 function outputCapFor(inputLen) {
-  return Math.max(800, Math.min(2000, Math.round(inputLen * 0.6)))
+  const n = Math.max(0, Number(inputLen) || 0)
+  if (n < 200) return Math.max(400, Math.min(800, Math.round(n * 3)))
+  if (n <= 800) return 800
+  return Math.min(3000, Math.max(800, Math.round(n * 1.1)))
 }
 
 function maxTokensFor(cap) {
-  return Math.min(4096, Math.max(2048, Math.round(cap * 2)))
+  return Math.min(6144, Math.max(2048, Math.round(cap * 2)))
 }
 
 async function callGatewayWithRetry(gw, req, onRetry, isCancelled) {
@@ -771,7 +914,9 @@ async function callGatewayWithRetry(gw, req, onRetry, isCancelled) {
 // this function hands back the raw message list and nothing more.
 async function fetchSessionMessages(sessionId) {
   const gw = host.getGateway()
-  if (!gw || !sessionId) return []
+  // Fresh primary drafts resolve to literal 'new' — no backend session exists
+  // yet, so skip the guaranteed not_found round-trip and log noise.
+  if (!gw || !sessionId || sessionId === 'new') return []
   try {
     const res = await gw.request('session.history', { session_id: sessionId }, 15_000)
     return Array.isArray(res?.messages) ? res.messages : []
@@ -783,46 +928,46 @@ async function fetchSessionMessages(sessionId) {
   }
 }
 
-// Best-effort pre-step. Returns the repaired text, or null meaning "enhance the
-// original". null deliberately covers every reason to skip — too long, carries
-// ref chips, too short, call failed, cancelled, empty output, or a guardrail
-// rejection — because none of them should block the enhancement the user asked
-// for. The caller never distinguishes, so a bad repair degrades to the old
-// behaviour instead of failing the click.
+// Best-effort pre-step. Returns `{ text, fatalError }`:
+//   - `text`: repaired text when applied, or null to skip/degrade
+//   - `fatalError`: non-transient error (hard quota / auth) so callers can fail
+//     fast instead of burning another failing call on the same model.
 async function runRepair(c, sessionId, text, st, seq, onRetry, glossary, profile) {
   if (text.length > REPAIR_SKIP_CHARS) {
     console.error('[prompt-enhancer] repair skip: draft too long', text.length)
-    return null
+    return { text: null, fatalError: null }
   }
-  if (CHIP_REF_RE.test(text)) {
-    console.error('[prompt-enhancer] repair skip: draft carries ref chips')
-    return null
-  }
-  if (text.trim().length < 8) {
-    console.error('[prompt-enhancer] repair skip: draft too short', text.length)
-    return null
+  const hasChips = CHIP_REF_RE.test(text)
+  if (proseLengthWithoutChips(text) < 8) {
+    console.error('[prompt-enhancer] repair skip: draft prose too short', text.length)
+    return { text: null, fatalError: null }
   }
   const gw = host.getGateway()
   if (!gw) {
     console.error('[prompt-enhancer] repair skip: no gateway')
-    return null
+    return { text: null, fatalError: null }
   }
+  const { masked, map } = hasChips ? maskProtectedTokens(text) : { masked: text, map: [] }
   let res
   try {
     // Model routing lives in config.yaml (auxiliary.prompt_repair), written by the
     // backend half — so the request itself stays bare and only names its profile.
+    const extraParts = []
+    if (map.length) {
+      extraParts.push('额外硬性约束：文本中的 ⟪REF_1⟫ 等占位符代表引用标记，必须逐字原样保留，不要修改、删除、复制或翻译。')
+    }
     const extra = glossaryBlock(glossary)
-    // The glossary lands AFTER the template's "只输出修正后的文本本身" line, so
-    // that rule is no longer the last thing the model reads — restate it after
-    // the block instead of letting a 30-word name list become the final beat.
+    if (extra) extraParts.push(extra)
+    // Any extra block lands AFTER the template's "只输出修正后的文本本身" line, so
+    // restate it at the end so the output rule remains the final beat.
     const instructions = REPAIR_TEMPLATE +
-      (extra ? `\n\n${extra}\n\n只输出修正后的文本本身，不要解释、不要前缀、不要代码围栏。` : '')
+      (extraParts.length ? `\n\n${extraParts.join('\n\n')}\n\n只输出修正后的文本本身，不要解释、不要前缀、不要代码围栏。` : '')
     const req = {
       instructions,
-      input: text,
+      input: masked,
       // Output is as long as the input, so the budget tracks it: the enhance
       // call's fixed 2048 would truncate a 1.5k-character draft.
-      max_tokens: Math.min(8192, Math.ceil(text.length * 1.6) + 256),
+      max_tokens: Math.min(8192, Math.ceil(masked.length * 1.6) + 256),
       temperature: 0, // proofreading is not a creative task
       task: 'prompt_repair'
     }
@@ -830,28 +975,26 @@ async function runRepair(c, sessionId, text, st, seq, onRetry, glossary, profile
     res = await callGatewayWithRetry(gw, req, onRetry, () => seq !== st.seq)
   } catch (e) {
     console.error('[prompt-enhancer] repair failed (enhancing the original):', e)
-    return null
+    return { text: null, fatalError: isHardQuotaOrFatal(e) ? e : null }
   }
-  if (seq !== st.seq) return null
+  if (seq !== st.seq) return { text: null, fatalError: null }
   const raw = String(res?.text ?? '')
-  const repaired = cleanRepair(raw)
+  const cleanedMasked = cleanRepair(raw)
+  const repaired = map.length ? unmaskProtectedTokens(cleanedMasked, map) : cleanedMasked
   if (!repaired || repaired === text) {
     // The most common "repair did nothing": the model judged the draft clean
-    // (or echoed it). Lengths only — the draft itself never goes to the log.
-    console.error('[prompt-enhancer] repair no-op', JSON.stringify({ inLen: text.length, outLen: repaired.length }))
-    return null
+    // (or echoed it), or dropped a placeholder. Lengths only — never log draft.
+    console.error('[prompt-enhancer] repair no-op', JSON.stringify({ inLen: text.length, outLen: repaired ? repaired.length : 0 }))
+    return { text: null, fatalError: null }
   }
-  // A slash reference is a machine token too. The old guard only knew about
-  // @file: chips, so a draft holding `/skill` references (repair is NOT skipped
-  // for those — only @chips are) could have them silently rewritten inside the
-  // 15% drift budget. Same gate as enhance, one definition.
+  // Verify drift against the prose and verify every @chip and /skill survived.
   if (!repairDriftOk(text, repaired) || !enhanceTokensOk(text, repaired)) {
     console.error('[prompt-enhancer] repair rejected by guardrail (drift/chip) — enhancing the original',
       JSON.stringify({ inLen: text.length, outLen: repaired.length }))
-    return null
+    return { text: null, fatalError: null }
   }
   console.error('[prompt-enhancer] repair applied', JSON.stringify({ inLen: text.length, outLen: repaired.length }))
-  return repaired
+  return { text: repaired, fatalError: null }
 }
 
 // Where a failed or cancelled run leaves the composer: if the repair pre-step
@@ -867,31 +1010,40 @@ function settlePhase(st) {
 // user's original" rule must not drift between the two paths.
 //   reason: 'applied'   — repaired text is in the composer, backup recorded
 //           'skipped'   — nothing to repair / guardrail rejected the result
+//           'fatal'     — non-transient error (hard quota / auth)
 //           'changed'   — the user edited the draft while we were working
 //           'cancelled' — the run was cancelled mid-flight
 async function repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, profile) {
-  const repaired = await runRepair(c, sessionId, text, st, seq, onRetry, glossary, profile)
-  if (seq !== st.seq) return { reason: 'cancelled', base: null }
-  if (!repaired) return { reason: 'skipped', base: null }
+  const { text: repaired, fatalError } = await runRepair(c, sessionId, text, st, seq, onRetry, glossary, profile)
+  if (seq !== st.seq) return { reason: 'cancelled', base: null, error: null }
+  if (fatalError) return { reason: 'fatal', base: null, error: fatalError }
+  if (!repaired) return { reason: 'skipped', base: null, error: null }
   // Same draft-unchanged guard as the enhance write-back: the user may have
   // kept typing while the repair call ran.
   const beforeWrite = await c.getDraft(sessionId)
-  if (beforeWrite !== text) return { reason: 'changed', base: null }
+  if (beforeWrite !== text) return { reason: 'changed', base: null, error: null }
   let wrote = false
-  try { wrote = await c.setDraft(sessionId, repaired) } catch { wrote = false }
-  if (!wrote) return { reason: 'changed', base: null }
+  let painted = null
+  st.writing = true
+  try {
+    try { wrote = await c.setDraft(sessionId, repaired) } catch { wrote = false }
+    if (wrote) painted = await c.getDraft(sessionId)
+  } finally {
+    st.writing = false
+  }
+  if (!wrote) return { reason: 'changed', base: null, error: null }
   // The app normalizes on paint; keep the composer's own text as the base so
   // the enhance guard and revert compare like with like.
-  const painted = await c.getDraft(sessionId)
   const base = typeof painted === 'string' && painted ? painted : repaired
   // Backup is the user's ORIGINAL text, set exactly once here — never
   // overwritten by the enhance write-back, so "revert" always lands on what the
   // user typed, not on the half-fixed draft.
   st.backup = text
+  st.repairedDraft = base
   st.lastApplied = base
   st.expected = base // our own write-back re-baselines the edit watch
   st.phase = 'repaired'
-  return { reason: 'applied', base }
+  return { reason: 'applied', base, error: null }
 }
 
 // ⌥-click path: repair only, stop there. The repaired draft stays revertable
@@ -904,12 +1056,6 @@ async function runRepairOnly(btnEl, onPhase, onRetry) {
   if (!editor.isContentEditable) return tNotify('error', 'notify.notEditable')
   const st = editorState(editor)
   if (st.phase === 'enhancing' || st.phase === 'repairing') return
-  // Profile captured ONCE, synchronously at click time — reading it per step
-  // would let a mid-run focus switch put the steps on different profiles.
-  // Known gap: focusedSessionProfile is the FOCUSED session's profile; the
-  // owning session's own profile has no host door yet, so enhancing a
-  // non-focused tile resolves under the focused profile (upstream-gap note,
-  // not a regression this plugin can fix).
   const profile = host.state.focusedSessionProfile.get()
   const sessionId = resolveSessionId(btnEl, () => host.state.activeSessionId.get())
   const text = (await c.getDraft(sessionId)) ?? ''
@@ -918,27 +1064,24 @@ async function runRepairOnly(btnEl, onPhase, onRetry) {
 
   const seq = ++st.seq
   st.backup = ''
+  st.repairedDraft = ''
   st.lastApplied = ''
   st.pending = ''
   st.pendingBase = ''
   st.expected = text // busy-phase edit watch: baseline = what we launched on
   st.phase = 'repairing'
   onPhase('repairing')
-  // Glossary is the repair step's only context: names, not the transcript. Skip
-  // the read entirely when runRepair would skip anyway (too long / chip draft /
-  // too short) — that is a 15s network round-trip for nothing.
-  const repairWillRun = text.length <= REPAIR_SKIP_CHARS && !CHIP_REF_RE.test(text) && text.trim().length >= 8
+  const repairWillRun = text.length <= REPAIR_SKIP_CHARS && proseLengthWithoutChips(text) >= 8
   const glossary = repairWillRun ? extractGlossary(await fetchSessionMessages(sessionId)) : []
   if (seq !== st.seq) return // cancelled while the history read was in flight
-  const { reason } = await repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, profile)
+  const { reason, error } = await repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, profile)
   if (reason === 'cancelled') return
   if (reason === 'applied') return onPhase('repaired')
   st.phase = 'idle'
   onPhase('idle')
-  // "Nothing happened" needs a reason: the draft changed under us, the draft is
-  // chip-only (repair skips those), or there was genuinely nothing to fix.
-  if (reason === 'changed') tNotify('info', 'notify.draftChanged')
-  else tNotify('info', CHIP_REF_RE.test(text) ? 'notify.repairChipSkip' : 'notify.repairNoChange')
+  if (reason === 'fatal') tNotify('error', 'notify.failed', formatErrorDetail(error))
+  else if (reason === 'changed') tNotify('info', 'notify.draftChanged')
+  else tNotify('info', 'notify.repairNoChange')
 }
 
 async function runEnhance(btnEl, onPhase, onRetry, opts) {
@@ -969,52 +1112,58 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
 
   const snapshot = text
   const seq = ++st.seq
+  const skipRepair = Boolean(opts?.skipRepair)
   // A fresh run owns its own backup: anything left over from a previous
   // enhance/revert must not be mistaken for this run's original draft.
   st.backup = ''
+  st.repairedDraft = ''
   st.lastApplied = ''
   st.pending = ''
   st.pendingBase = ''
   st.expected = text // busy-phase edit watch: baseline = what we launched on
   // Spin FIRST, read history second: a session history read can take seconds,
   // and a click that shows nothing for 15s reads as a dead button.
-  st.phase = 'repairing'
-  onPhase('repairing')
+  const initPhase = skipRepair ? 'enhancing' : 'repairing'
+  st.phase = initPhase
+  onPhase(initPhase)
 
   // One history read feeds both uses: the repair glossary (always, when repair
   // will actually run) and the ⇧-click context block (opt-in). It is fetched
   // once because both steps need the same snapshot, and skipped entirely when
   // neither will use it.
   const wantContext = Boolean(opts?.useContext)
-  const repairWillRun = text.length <= REPAIR_SKIP_CHARS && !CHIP_REF_RE.test(text) && text.trim().length >= 8
+  const repairWillRun = !skipRepair && text.length <= REPAIR_SKIP_CHARS && proseLengthWithoutChips(text) >= 8
   const messages = wantContext || repairWillRun ? await fetchSessionMessages(sessionId) : []
   if (seq !== st.seq) return // cancelled while the history read was in flight
   const glossary = repairWillRun ? extractGlossary(messages) : []
   const contextBlock = wantContext ? buildContextBlock(messages) : ''
 
   // ── step 1: repair the draft (independent, best-effort) ─────────────────
-  // Its own state phase and its own call. The repaired text is written back to
-  // the composer so the user SEES what changed — the composer is the review
-  // surface, there is no diff panel — and so the step still leaves them with a
-  // clean draft if the enhancement that follows fails.
-  const repairStep = await repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, profile)
-  if (repairStep.reason === 'cancelled') return // draft untouched
-  if (repairStep.reason === 'changed') {
-    tNotify('info', 'notify.draftChanged')
-    st.phase = 'idle'
-    onPhase('idle')
-    return
+  let base = snapshot
+  if (!skipRepair) {
+    const repairStep = await repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, profile)
+    if (repairStep.reason === 'cancelled') return // draft untouched
+    if (repairStep.reason === 'changed') {
+      tNotify('info', 'notify.draftChanged')
+      st.phase = 'idle'
+      onPhase('idle')
+      return
+    }
+    // Fail fast on hard quota / auth errors when both steps share a model:
+    // running step 2 against the same exhausted provider would only waste time.
+    if (repairStep.reason === 'fatal' && !splitTasks) {
+      tNotify('error', 'notify.failed', formatErrorDetail(repairStep.error))
+      st.phase = 'idle'
+      onPhase('idle')
+      return
+    }
+    base = repairStep.base ?? snapshot
+    if (repairStep.reason === 'applied') onPhase('repaired')
   }
-  const base = repairStep.base ?? snapshot
-  if (repairStep.reason === 'applied') onPhase('repaired')
 
   // ── step 2: enhance on top of the repaired draft ────────────────────────
   const hasChips = CHIP_REF_RE.test(base)
-  // A slash reference is a machine token too — position 0 (command the app runs)
-  // or inline (`/skill` in prose, which is how skills are addressed anywhere in a
-  // draft). The hard gate rejects a result that drops one, so the model has to be
-  // told about them even when the draft carries no @ref. Without this, every
-  // `/plan ...` draft was rejected.
+  const hasLeadingCmd = Boolean(slashCommandOf(base))
   const needsTokenClause = hasChips || slashReferencesOf(base).length > 0
   st.phase = 'enhancing'
   onPhase('enhancing')
@@ -1026,9 +1175,17 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
     // template is false for this call.
     if (contextBlock) blocks.push(contextBlock)
     if (needsTokenClause) {
-      blocks.push('额外硬性约束：草稿中的 @file:、@folder:、@url:、@image: 等引用标记，以及 /命令（行首的调用和行内的 /skill 引用），都是机器 token。逐字保留，位置可以调整；禁止改写、翻译、删除，也不要给它们加引号或反引号。')
+      blocks.push(
+        '额外硬性约束：草稿中的 @file:、@folder:、@url:、@image: 等引用标记，以及 /命令（行首的调用和行内的 /skill 引用），都是机器 token。逐字保留，位置可以调整' +
+        (hasLeadingCmd ? '（但行首的 /命令 必须继续留在最开头）' : '') +
+        '；禁止改写、翻译、删除，也不要给它们加引号或反引号。'
+      )
     }
-    blocks.push(`【输出上限】不超过 ${cap} 字符（本次按输入长度自适应，只是天花板）。`)
+    if (isPureEnglishDraft(base)) {
+      blocks.push(`[Output ceiling] At most ${cap} characters (adaptive cap, not a target). Keep the output strictly in English matching the draft.`)
+    } else {
+      blocks.push(`【输出上限】不超过 ${cap} 字符（本次按输入长度自适应，只是天花板）。`)
+    }
     const instructions = blocks.join('\n\n')
     const req = {
       instructions,
@@ -1040,20 +1197,10 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
       // can pin a provider/model per step.
       task: 'prompt_enhancement'
     }
-    // Both steps follow the same auxiliary config; the request stays bare.
-    // `profile` was captured at click time — see the note at the top of runEnhance.
     Object.assign(req, profileScope(profile))
-    // host.request is hard-capped at the gateway default 30s
-    // (DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS) — LLM generation routinely exceeds
-    // it. getGateway().request takes timeoutMs as its 3rd arg (client wait).
-    // NOTE: the backend caps the generation itself at 60s regardless
-    // (agent/oneshot.py run_oneshot timeout=60.0), so `auxiliary.<task>.timeout`
-    // does NOT apply on this path — the client-side wait is only the outer bound.
     const gw = host.getGateway()
     if (!gw) throw new Error('Hermes gateway unavailable')
     const res = await callGatewayWithRetry(gw, req, onRetry, () => seq !== st.seq)
-    // Cancelled while waiting → discard the late result silently (the editor
-    // still holds whatever step 1 left there; nothing to roll back).
     if (seq !== st.seq) return
     const cleaned = cleanEnhance(String(res?.text ?? ''))
     if (!cleaned.trim()) throw new Error('empty')
@@ -1065,10 +1212,6 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
       onPhase(p)
       return
     }
-    // Hard gate, same class as repair's: a result that dropped an @ref or the
-    // leading /command would break the chip on write-back, and a chip that
-    // silently vanishes is worse than no enhancement at all. Refuse the write
-    // and say why — the draft is untouched, so there is nothing to revert.
     if (!enhanceTokensOk(base, cleaned)) {
       console.error('[prompt-enhancer] enhance rejected by guardrail (reference token lost)',
         JSON.stringify({ inLen: base.length, outLen: cleaned.length }))
@@ -1082,13 +1225,15 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
     // the pre-repair text, so revert still lands on what the user typed.
     if (!st.backup) st.backup = snapshot
     st.lastApplied = cleaned
-    // SDK-only write: false/throw = no mounted surface claimed the address
-    // (user switched away mid-call). Park the finished result as READY instead
-    // of dropping it: the button turns into "result ready", and one click back
-    // on the owning session applies it (applyPending re-verifies the draft
-    // guard). Never reach into the DOM.
     let applied = false
-    try { applied = await c.setDraft(sessionId, cleaned) } catch { applied = false }
+    let painted = null
+    st.writing = true
+    try {
+      try { applied = await c.setDraft(sessionId, cleaned) } catch { applied = false }
+      if (applied) painted = await c.getDraft(sessionId)
+    } finally {
+      st.writing = false
+    }
     if (!applied) {
       st.pending = cleaned
       st.pendingBase = base
@@ -1097,12 +1242,8 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
       tNotify('info', 'notify.resultReady')
       return
     }
-    // The app normalizes on paint (a known `/token` becomes a pill, a ref
-    // token gains its canonical quoting) — store the composer's OWN text so
-    // the auto-reset observer and revert's stale check compare like with
-    // like instead of tripping on that normalization.
-    const painted = await c.getDraft(sessionId)
     if (typeof painted === 'string') st.lastApplied = painted
+    st.expected = st.lastApplied
     st.phase = 'enhanced'
     onPhase('enhanced')
     if (looksTruncated(cleaned)) {
@@ -1111,9 +1252,7 @@ async function runEnhance(btnEl, onPhase, onRetry, opts) {
   } catch (err) {
     if (seq !== st.seq) return // cancelled during retry backoff — stay quiet
     console.error('[prompt-enhancer] enhance failed:', err)
-    const raw = String(err?.message ?? err ?? '')
-    // Gateway errors can carry a whole JSON body; a toast is not a log viewer.
-    tNotify('error', 'notify.failed', raw.length > 120 ? `${raw.slice(0, 120)}…` : raw)
+    tNotify('error', 'notify.failed', formatErrorDetail(err))
     // A failed enhance must not strand a repaired draft in an unusable state:
     // it stays revertable, so the user can still get their typing back.
     const p = settlePhase(st)
@@ -1141,12 +1280,10 @@ async function applyPending(btnEl, onPhase) {
   const sessionId = resolveSessionId(btnEl, () => host.state.activeSessionId.get())
   const live = await c.getDraft(sessionId)
   if (live !== st.pendingBase) {
-    // Draft moved on while the result was parked — the result no longer
-    // matches what the user is typing. Drop it entirely (revert mode too:
-    // the original was never replaced, so there is nothing to restore).
     tNotify('info', 'notify.draftChanged')
     st.phase = 'idle'
     st.backup = ''
+    st.repairedDraft = ''
     st.lastApplied = ''
     st.pending = ''
     st.pendingBase = ''
@@ -1154,16 +1291,18 @@ async function applyPending(btnEl, onPhase) {
     return
   }
   let applied = false
-  try { applied = await c.setDraft(sessionId, pending) } catch { applied = false }
+  let painted = null
+  st.writing = true
+  try {
+    try { applied = await c.setDraft(sessionId, pending) } catch { applied = false }
+    if (applied) painted = await c.getDraft(sessionId)
+  } finally {
+    st.writing = false
+  }
   if (!applied) {
-    // Still unmounted (should not happen — the click came from this composer).
-    // Stay ready: the result is not lost.
     tNotify('info', 'notify.resultReady')
     return
   }
-  // Same normalization rule as the direct write-back: store the composer's OWN
-  // text so revert's stale check compares like with like.
-  const painted = await c.getDraft(sessionId)
   if (typeof painted === 'string') st.lastApplied = painted
   st.pending = ''
   st.pendingBase = ''
@@ -1171,7 +1310,7 @@ async function applyPending(btnEl, onPhase) {
   onPhase('enhanced')
 }
 
-async function revert(btnEl, onPhase) {
+async function revert(btnEl, onPhase, opts) {
   const c = sdkComposer()
   if (!c) return
   const editor = resolveEditor(btnEl)
@@ -1183,18 +1322,46 @@ async function revert(btnEl, onPhase) {
     tNotify('info', 'notify.revertStale')
     st.phase = 'idle'
     st.backup = ''
+    st.repairedDraft = ''
     st.lastApplied = ''
     onPhase('idle')
     return
   }
+  // ⌥-click on ↩ when enhanced and a repaired intermediate exists: step back to
+  // the typo-fixed draft (keeps st.backup so one more click returns to original).
+  const stepToRepaired = Boolean(opts?.toRepaired && st.phase === 'enhanced' && st.repairedDraft && st.repairedDraft !== st.backup)
   let applied = false
-  try { applied = await c.setDraft(sessionId, st.backup) } catch { applied = false }
-  if (!applied) tNotify('info', 'notify.revertStale')
-  // One level only: back to what the user typed (typos included). There is no
-  // intermediate "repaired" step to land on — that would make a single revert
-  // click feel like it did not finish.
+  let painted = null
+  st.writing = true
+  try {
+    try {
+      applied = stepToRepaired
+        ? await c.setDraft(sessionId, st.repairedDraft)
+        : await c.setDraft(sessionId, st.backup)
+    } catch { applied = false }
+    if (applied && stepToRepaired) painted = await c.getDraft(sessionId)
+  } finally {
+    st.writing = false
+  }
+  if (!applied) {
+    tNotify('info', 'notify.revertStale')
+    st.phase = 'idle'
+    st.backup = ''
+    st.repairedDraft = ''
+    st.lastApplied = ''
+    onPhase('idle')
+    return
+  }
+  if (stepToRepaired) {
+    st.lastApplied = typeof painted === 'string' && painted ? painted : st.repairedDraft
+    st.phase = 'repaired'
+    onPhase('repaired')
+    return
+  }
+  // Default click = one level only: back to what the user typed (typos included).
   st.phase = 'idle'
   st.backup = ''
+  st.repairedDraft = ''
   st.lastApplied = ''
   onPhase('idle')
 }
@@ -1245,24 +1412,51 @@ function EnhanceButton() {
 
   // Portal shell only: the mic lives inside the controls group, where the host
   // exposes no composer slot. Move this trigger's node to the mic's right and
-  // keep it there across re-renders; classic leaves the slot's own position.
+  // keep it there across re-renders; restore it to its original parent on
+  // unmount or when switching back to classic shell so React's removeChild
+  // never throws NotFoundError.
   useLayoutEffect(() => {
-    if (document.documentElement.dataset.shell !== 'portal') return
     const anchor = btnRef.current?.closest?.('[data-prompt-enhancer-anchor]')
     if (!anchor) return
-    const trailing = anchor.closest('[data-slot="composer-trailing-actions"]')
-    const footer = trailing?.querySelector('[data-slot="composer-footer-controls"]')
-    const mic = footer?.firstElementChild
-    if (!footer || !mic) return
-    const place = () => {
-      if (anchor.parentElement !== footer || anchor.previousElementSibling !== mic) {
-        footer.insertBefore(anchor, mic.nextSibling)
+    const origParent = anchor.parentElement
+    const origNext = anchor.nextSibling
+    if (!origParent) return
+    const restore = () => {
+      if (anchor.parentElement !== origParent && origParent.isConnected) {
+        origParent.insertBefore(anchor, origNext && origNext.parentElement === origParent ? origNext : null)
       }
     }
-    place()
-    const mo = new MutationObserver(place)
-    mo.observe(footer, { childList: true })
-    return () => mo.disconnect()
+    let footerMo = null
+    const syncPosition = () => {
+      footerMo?.disconnect()
+      footerMo = null
+      if (document.documentElement.dataset.shell !== 'portal') {
+        restore()
+        return
+      }
+      const trailing = origParent.closest?.('[data-slot="composer-trailing-actions"]')
+        ?? anchor.closest?.('[data-slot="composer-trailing-actions"]')
+      const footer = trailing?.querySelector('[data-slot="composer-footer-controls"]')
+      if (!footer) return
+      const place = () => {
+        const mic = Array.from(footer.children).find((el) => el !== anchor)
+        if (!mic) return
+        if (anchor.parentElement !== footer || anchor.previousElementSibling !== mic) {
+          footer.insertBefore(anchor, mic.nextSibling)
+        }
+      }
+      place()
+      footerMo = new MutationObserver(place)
+      footerMo.observe(footer, { childList: true })
+    }
+    syncPosition()
+    const shellMo = new MutationObserver(syncPosition)
+    shellMo.observe(document.documentElement, { attributes: true, attributeFilter: ['data-shell'] })
+    return () => {
+      footerMo?.disconnect()
+      shellMo.disconnect()
+      restore()
+    }
   }, [])
   // Phase is per-composer: React state drives THIS instance's render only;
   // the authoritative copy lives in stateByEditor (keyed by editor node) so
@@ -1323,15 +1517,16 @@ function EnhanceButton() {
     // any mutation re-reads the authoritative draft and drops to idle when it
     // diverges from what we applied. DOM is never written from here.
     const mo = new MutationObserver(() => {
-      if (!holdsOurs()) return
+      if (st.writing || !holdsOurs()) return
       const c = sdkComposer()
       if (!c) return
       const btn = btnRef.current
       void c.getDraft(resolveSessionId(btn, () => host.state.activeSessionId.get())).then((live) => {
-        if (!holdsOurs()) return
+        if (st.writing || !holdsOurs()) return
         if (live !== null && live !== st.lastApplied) {
           st.phase = 'idle'
           st.backup = ''
+          st.repairedDraft = ''
           st.lastApplied = ''
           setPhase('idle')
         }
@@ -1386,9 +1581,10 @@ function EnhanceButton() {
     let timer = null
     let reading = false
     const mo = new MutationObserver(() => {
-      if (timer || reading) return
+      if (st.writing || timer || reading) return
       timer = setTimeout(() => {
         timer = null
+        if (st.writing) return
         if (st.phase !== 'enhancing' && st.phase !== 'repairing') return
         if (reading) return
         const c = sdkComposer()
@@ -1396,6 +1592,7 @@ function EnhanceButton() {
         reading = true
         void c.getDraft(resolveSessionId(btnRef.current, () => host.state.activeSessionId.get())).then((live) => {
           reading = false
+          if (st.writing) return
           if (st.phase !== 'enhancing' && st.phase !== 'repairing') return
           if (live === null || live === st.expected) return // unchanged → keep waiting
           // The user edited the draft mid-run: stop THIS run. Re-triggering is
@@ -1404,6 +1601,7 @@ function EnhanceButton() {
           st.seq++
           st.phase = 'idle'
           st.backup = ''
+          st.repairedDraft = ''
           st.lastApplied = ''
           st.pending = ''
           st.pendingBase = ''
@@ -1424,10 +1622,9 @@ function EnhanceButton() {
     const editor = resolveEditor(btnRef.current)
     const st = editor ? editorState(editor) : null
     const current = st?.phase ?? phaseRef.current
-    // Both "holds our text" states revert the same way — one click, back to the
-    // user's original typing. `repaired` is a partial success, not a second
-    // level of undo.
-    if (current === 'enhanced' || current === 'repaired') void revert(btnRef.current, syncPhase)
+    // Default click reverts straight to the user's original typing.
+    // ⌥-click on ↩ in `enhanced` steps back to the typo-fixed intermediate when present.
+    if (current === 'enhanced' || current === 'repaired') void revert(btnRef.current, syncPhase, { toRepaired: Boolean(e?.altKey) })
     else if (current === 'enhancing' || current === 'repairing') {
       // The spinning button is a cancel button. Bump THIS
       // editor's seq so its in-flight request's late result is discarded.
@@ -1440,16 +1637,24 @@ function EnhanceButton() {
     // the revert and busy states, the button has exactly one meaning here — a
     // modifier must not silently change it.
     else if (current === 'ready') void applyPending(btnRef.current, syncPhase)
-    // ⌥/Option-click = repair only, no enhancement. Only honoured from idle:
-    // in the revert and busy states the button has exactly one meaning and a
-    // modifier must not silently change it.
+    // Skip-repair shortcut (enhanceRaw keybind)
+    else if (e?.skipRepair) runEnhance(btnRef.current, syncPhase, syncRetry, { skipRepair: true })
+    // ⌥/Option-click = repair only, no enhancement.
     else if (e?.altKey) runRepairOnly(btnRef.current, syncPhase, syncRetry)
     // ⇧-click = same two-step run, plus the previous turn as read-only context.
-    // Off by default on purpose: context that leaks into the output arrives at
-    // the main model as "what the user just said", which is worse than none.
     else if (e?.shiftKey) runEnhance(btnRef.current, syncPhase, syncRetry, { useContext: true })
     else runEnhance(btnRef.current, syncPhase, syncRetry)
   }
+
+  const onClickRef = useRef(onClick)
+  onClickRef.current = onClick
+  useLayoutEffect(() => {
+    const btn = btnRef.current
+    if (!btn) return
+    const dispatch = (mods) => onClickRef.current(mods)
+    buttonTriggerMap.set(btn, dispatch)
+    return () => { buttonTriggerMap.delete(btn) }
+  }, [])
 
   const busy = phase === 'enhancing' || phase === 'repairing'
   // The bubble carries the current STATE only: modifier hints and the pinned
@@ -1465,18 +1670,14 @@ function EnhanceButton() {
           : phase === 'enhanced' ? t('tip.revert')
             : t('tip.idle')
 
-  // The MENU is not ours: ModelCatalogMenu from the SDK is the same component
-  // the composer's model pill renders (search, provider grouping, favorites) —
-  // only the controller differs. Ours holds a DETACHED pick instead of writing
-  // to a live session: `select` = this run only, and persistence is the explicit
-  // footer toggle, so a one-off pick can't silently rewrite the default route.
-  // Effort/fast have no wire path on llm.oneshot → that submenu is inert.
+  // The MENU is Hermes's own ModelCatalogMenu; our controller writes the chosen
+  // provider/model into config.yaml (auxiliary.prompt_repair / prompt_enhancement)
+  // via the backend half. Effort/fast have no wire path on llm.oneshot.
   const menuController = {
     applyPreset: () => {},
     current: { effort: '', fast: false, model: activePin?.model ?? '', provider: activePin?.provider ?? '' },
     presetFor: () => ({}),
-    // Picking IS the decision: the choice is stored and stays. No "this run"
-    // scope, so there is no second dimension to explain in the menu.
+    // Picking IS the decision: the choice is stored and stays.
     select: (model, provider) => {
       suppressClose.current = true // stay open: the user may reconsider or unpin
       void saveModel(provider, model) // writes auxiliary.prompt_* via the backend half
@@ -1485,11 +1686,16 @@ function EnhanceButton() {
   }
 
   // Two lines, one fact each: WHAT the button follows, and WHICH model that is.
-  // Two states only — main model or a custom one. Host-side plumbing is not the
-  // user's problem and never shows up here.
+  // When repair & enhance are configured separately via Settings/config.yaml,
+  // surface both explicitly so the user knows picking here will unify them.
   const isPinned = pinComplete(pin.pinned)
-  const statusTitle = isPinned ? t('menu.statusPinTitle') : t('menu.statusMainTitle')
-  const statusValue = isPinned ? pinLabel(pin.pinned) : (mainModel || '—')
+  const isSplit = Boolean(pin.split)
+  const statusTitle = isSplit
+    ? t('menu.statusSplitTitle')
+    : (isPinned ? t('menu.statusPinTitle') : t('menu.statusMainTitle'))
+  const statusValue = isSplit
+    ? t('menu.splitValue', pin.split.repair?.model || '', pin.split.enhancement?.model || '')
+    : (isPinned ? pinLabel(pin.pinned) : (mainModel || '—'))
 
   return jsx(DropdownMenu, {
     open: menuOpen,
@@ -1624,7 +1830,7 @@ function EnhanceButton() {
               // they have already done the thing.
               jsx(DropdownMenuItem, {
                 key: 'reset',
-                disabled: !pinComplete(pin.pinned),
+                disabled: !pinComplete(pin.pinned) && !isSplit,
                 onSelect: (e) => {
                   e.preventDefault()
                   void saveModel('', '') // clears auxiliary.prompt_* → back to the main model
@@ -1656,6 +1862,7 @@ export default {
     restApi = typeof ctx.rest === 'function' ? ctx.rest : null
     keepLocalOnly = restApi === null
     pinnedModel = loadPin()
+    splitTasks = null
     hostRejectsProfile = false
     // Two windows share one localStorage but not one module: mirror the other
     // window's writes instead of showing a stale default there. (Was `defaultPin
@@ -1678,7 +1885,8 @@ export default {
         enhanceKeybindContributions({
           enhance: kbLabels('keybinds.enhance'),
           repairOnly: kbLabels('keybinds.repairOnly'),
-          enhanceContext: kbLabels('keybinds.enhanceContext')
+          enhanceContext: kbLabels('keybinds.enhanceContext'),
+          enhanceRaw: kbLabels('keybinds.enhanceRaw')
         }).forEach((action, i) => {
           ctx.register({ id: `enhance-shortcut-${i}`, area: 'keybinds', data: action })
         })

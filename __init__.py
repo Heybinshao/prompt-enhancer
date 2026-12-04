@@ -34,6 +34,7 @@ _ENHANCE_I18N = {
         "enhance.help": "/enhance — turn a draft into a structured, executable prompt (runs host-side; works in the mobile app, Telegram and the CLI)\n\nUsage:\n  /enhance <draft>        repair typos first, then rewrite (2 calls, ~10-20s)\n  /enhance fix <draft>    repair only — no rewrite (1 call, fastest)\n  /enhance raw <draft>    rewrite only — skip the repair pass\n  /enhance copy <draft>   same as both, wrapped in a code fence for one-tap copy\n\nThe reply is the rewritten text itself. The model follows the same setting as the desktop enhance button (Settings ▸ auxiliary tasks: prompt_repair / prompt_enhancement).",
         "enhance.err.too_long": "Draft is {count} chars — over the {max}-char limit. Split it into parts or shorten it.",
         "enhance.err.empty": "The model returned an empty answer — try again?",
+        "enhance.err.chip_lost": "Rewrite dropped a reference tag (@file / /skill) — kept your original draft.",
         "enhance.fail": "Enhance failed: {detail}",
         "aux.prompt_repair.name": "Prompt repair",
         "aux.prompt_repair.description": "prompt-enhancer step 1: fix common typos and dictation slips",
@@ -44,6 +45,7 @@ _ENHANCE_I18N = {
         "enhance.help": "/enhance — 把草稿改写成可执行的结构化提示词（在主机侧跑，手机 app、Telegram、命令行都能用）\n\n用法：\n  /enhance <草稿>        先修语音/打字错字，再改写（两次调用，约 10–20 秒）\n  /enhance fix <草稿>    只修错字，不改写（一次调用，最快）\n  /enhance raw <草稿>    只改写，跳过修错字\n  /enhance copy <草稿>   同上，结果包成代码块（客户端若给代码块配了复制按钮，可一键复制）\n\n只输出改写后的文本，直接长按复制即可。模型跟桌面那个增强按钮共用\n（设置里的 auxiliary.prompt_repair / prompt_enhancement）。",
         "enhance.err.too_long": "草稿 {count} 字符，超过 {max} 的上限——分两段发，或缩短后再来。",
         "enhance.err.empty": "模型返回了空内容，再试一次？",
+        "enhance.err.chip_lost": "改写结果丢了引用标记（@file / /skill），已保留你的原文。",
         "enhance.fail": "增强失败：{detail}",
         "aux.prompt_repair.name": "提示词修复",
         "aux.prompt_repair.description": "prompt-enhancer 第一步：修正常见笔误与口语句",
@@ -85,6 +87,8 @@ def register(ctx) -> None:
 # ── /enhance command core (merged from prompt-enhance-cmd) ──────────────────
 
 import re  # noqa: E402
+import time  # noqa: E402
+from collections import Counter  # noqa: E402
 from typing import Optional  # noqa: E402
 
 # ── templates (mirror of desktop/plugin.js) ─────────────────────────────────
@@ -145,15 +149,31 @@ REPAIR_MAX_DRIFT_RATIO = 0.15
 #: Same ceiling the composer enforces on a draft.
 MAX_INPUT_CHARS = 8000
 
+#: Minimum prose length (excluding @chips) for automatic repair in both/copy mode.
+REPAIR_MIN_PROSE_CHARS = 8
+#: Backoff delays (seconds) for transient 429 rate-limit retries.
+RETRY_DELAYS_SEC = (3.0, 5.0)
+
 TOKEN_CLAUSE = (
     "额外硬性约束：草稿中的 @file:、@folder:、@url:、@image: 等引用标记，以及 /命令"
     "（行首的调用和行内的 /skill 引用），都是机器 token。逐字保留，位置可以调整；"
     "禁止改写、翻译、删除，也不要给它们加引号或反引号。"
 )
 
+TOKEN_CLAUSE_LEADING = (
+    "额外硬性约束：草稿中的 @file:、@folder:、@url:、@image: 等引用标记，以及 /命令"
+    "（行首的调用和行内的 /skill 引用），都是机器 token。逐字保留，位置可以调整"
+    "（但行首的 /命令 必须继续留在最开头）；禁止改写、翻译、删除，也不要给它们加引号或反引号。"
+)
+
+REPAIR_MASK_CLAUSE = (
+    "额外硬性约束：文本中的 ⟪REF_1⟫ 等占位符代表引用标记，必须逐字原样保留，"
+    "不要修改、删除、复制或翻译。"
+)
+
 HELP_KEY = "enhance.help"  # resolved through t() at call time — follows the host language
 
-# ── cleanup (mirror of desktop/plugin.js) ───────────────────────────────────
+# ── cleanup & guardrails (mirror of desktop/plugin.js) ──────────────────────
 
 _QUOTE_PAIRS = (
     ('"', '"'), ("'", "'"), ("\u201c", "\u201d"), ("\u2018", "\u2019"),
@@ -166,11 +186,43 @@ _REPAIR_PREFIX_RE = re.compile(
     r"|(?:修复后|修正后|校对后|已修复|修正版本))[:：]\s*"
 )
 
-_TOKEN_RE = re.compile(
-    r"@(?:file|folder|url|image|tool|line|terminal|session):[^\s，。；、）)】」』]+"
-    r"|(?<![\w/])/[a-z][\w-]*",
+_ENHANCE_PREFIX_RE = re.compile(
+    r"^(?:以下是(?:改写|增强|优化|润色)(?:后|过的)?的?(?:提示词|草稿|文本|版本|内容|结果)"
+    r"|(?:改写|增强|优化|润色)(?:后|过的?)的(?:提示词|草稿|文本|版本|内容|结果)"
+    r"|(?:改写后|增强后|优化后|润色后|改写版本|增强版本))[:：]\s*"
+)
+
+_CHIP_TOKEN_RE = re.compile(
+    r"@(?:file|folder|url|image|tool|line|terminal|session):(?:\"[^\"\n]+\"|[^\s，。；、）)】」』]+)"
+)
+_SLASH_CMD_RE = re.compile(r"^/[A-Za-z][A-Za-z0-9_-]{0,31}(?=\s|$)")
+_SLASH_REF_RE = re.compile(r"(?:^|[\s\uFFFC])(/[A-Za-z][A-Za-z0-9_-]{0,31})(?![\w./-])")
+
+_HARD_QUOTA_RE = re.compile(
+    r"insufficient_quota|out of its allowance|quota.?exceeded|billing"
+    r"|invalid_api_key|authentication|unauthorized|\b40[13]\b",
     re.IGNORECASE,
 )
+_RATE_LIMIT_RE = re.compile(r"429|rate.?limit", re.IGNORECASE)
+_NESTED_MSG_RE = re.compile(r"""['"]message['"]\s*:\s*(['"])((?:\\.|(?!\1).)+)\1""")
+
+
+def _is_hard_quota_or_fatal(exc: BaseException) -> bool:
+    return bool(_HARD_QUOTA_RE.search(f"{type(exc).__name__} {exc}"))
+
+
+def _is_rate_limited(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}"
+    return bool(_RATE_LIMIT_RE.search(text)) and not _is_hard_quota_or_fatal(exc)
+
+
+def _format_error_detail(exc: BaseException, max_len: int = 160) -> str:
+    raw = str(exc).strip() or type(exc).__name__
+    m = _NESTED_MSG_RE.search(raw)
+    msg = m.group(2).replace("\\n", " ").replace("\\'", "'").replace('\\"', '"').strip() if m else raw
+    if len(msg) > max_len:
+        return f"{msg[:max_len]}…"
+    return msg
 
 
 def _strip_fence(text: str) -> str:
@@ -178,9 +230,13 @@ def _strip_fence(text: str) -> str:
     if not t.startswith("```"):
         return t
     lines = t.splitlines()
-    if len(lines) >= 2 and lines[-1].strip() == "```":
-        return "\n".join(lines[1:-1]).strip()
-    return t
+    if len(lines) < 2 or lines[-1].strip() != "```":
+        return t
+    # Only unwrap when the fence encloses the entire string.
+    for line in lines[1:-1]:
+        if line.strip().startswith("```"):
+            return t
+    return "\n".join(lines[1:-1]).strip()
 
 
 def _strip_wrapping_quotes(text: str) -> str:
@@ -190,59 +246,168 @@ def _strip_wrapping_quotes(text: str) -> str:
     for open_q, close_q in _QUOTE_PAIRS:
         if not (t.startswith(open_q) and t.endswith(close_q)):
             continue
-        if t.count(open_q) != t.count(close_q):
-            continue
-        return t[len(open_q): len(t) - len(close_q)].strip()
+        if open_q == close_q:
+            if t.count(open_q) != 2:
+                continue
+            return t[len(open_q): len(t) - len(close_q)].strip()
+        depth = 0
+        wraps_whole = True
+        for idx, ch in enumerate(t):
+            if ch == open_q:
+                depth += 1
+            elif ch == close_q:
+                depth -= 1
+                if depth < 0 or (depth == 0 and idx < len(t) - 1):
+                    wraps_whole = False
+                    break
+        if wraps_whole and depth == 0:
+            return t[len(open_q): len(t) - len(close_q)].strip()
     return t
 
 
 def _clean_repair(text: str) -> str:
-    raw = (text or "").strip()
+    raw = _strip_fence(text or "").strip()
     raw = _REPAIR_PREFIX_RE.sub("", raw)
-    return _strip_wrapping_quotes(raw).strip()
+    return _strip_wrapping_quotes(_strip_fence(raw)).strip()
+
+
+def _clean_enhance(text: str) -> str:
+    raw = _strip_fence(text or "").strip()
+    raw = _ENHANCE_PREFIX_RE.sub("", raw).strip()
+    return _strip_wrapping_quotes(_strip_fence(raw)).strip()
+
+
+def _slash_references_of(text: str) -> list[str]:
+    out: list[str] = []
+    for m in _SLASH_REF_RE.finditer(text or ""):
+        tok = m.group(1)
+        if tok and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _chips_preserved(original: str, output: str) -> bool:
+    tokens = _CHIP_TOKEN_RE.findall(original or "")
+    if not tokens:
+        return True
+    out = output or ""
+    for token, need in Counter(tokens).items():
+        if out.count(token) < need:
+            return False
+    return True
+
+
+def _enhance_tokens_ok(original: str, output: str) -> bool:
+    if not _chips_preserved(original, output):
+        return False
+    orig_refs = _slash_references_of(original)
+    if not orig_refs:
+        return True
+    out_refs = set(_slash_references_of(output))
+    return all(tok in out_refs for tok in orig_refs)
+
+
+def _mask_protected_tokens(text: str) -> tuple[str, list[tuple[str, str]]]:
+    mapping: list[tuple[str, str]] = []
+
+    def _repl(match: re.Match[str]) -> str:
+        placeholder = f"⟪REF_{len(mapping) + 1}⟫"
+        mapping.append((placeholder, match.group(0)))
+        return placeholder
+
+    masked = _CHIP_TOKEN_RE.sub(_repl, text or "")
+    return masked, mapping
+
+
+def _unmask_protected_tokens(text: str, mapping: list[tuple[str, str]]) -> Optional[str]:
+    if not mapping:
+        return text or ""
+    out = text or ""
+    for placeholder, original in mapping:
+        if out.count(placeholder) != 1:
+            return None
+        out = out.replace(placeholder, original, 1)
+    return out
+
+
+def _prose_length_without_chips(text: str) -> int:
+    return len(_CHIP_TOKEN_RE.sub("", text or "").strip())
+
+
+def _is_pure_english_draft(text: str) -> bool:
+    s = text or ""
+    return not re.search(r"[\u4e00-\u9fff]", s) and bool(re.search(r"[A-Za-z]{3,}", s))
 
 
 # ── LLM calls ───────────────────────────────────────────────────────────────
 
 
 def _output_cap_for(input_len: int) -> int:
-    return max(800, min(2000, round(input_len * 0.6)))
+    n = max(0, int(input_len))
+    if n < 200:
+        return max(400, min(800, round(n * 3)))
+    if n <= 800:
+        return 800
+    return min(3000, max(800, round(n * 1.1)))
 
 
 def _max_tokens_for(cap: int) -> int:
-    return min(4096, max(2048, round(cap * 2)))
+    return min(6144, max(2048, round(cap * 2)))
 
 
 def _oneshot(instructions: str, user_input: str, task: str, max_tokens: int, temperature: float = 0.3) -> str:
     """Public route only: ``ctx.llm.complete`` with our own registered task slot."""
     if _LLM is None:
         raise RuntimeError("prompt-enhancer is not registered yet — no LLM door")
-    result = _LLM.complete(
-        messages=[
-            {"role": "system", "content": instructions},
-            {"role": "user", "content": user_input},
-        ],
-        task=task,
-        max_tokens=max_tokens,
-        temperature=temperature,
-        timeout=60.0,
-    )
-    return result.text
+    attempt = 0
+    while True:
+        try:
+            result = _LLM.complete(
+                messages=[
+                    {"role": "system", "content": instructions},
+                    {"role": "user", "content": user_input},
+                ],
+                task=task,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout=60.0,
+            )
+            return result.text
+        except Exception as exc:  # noqa: BLE001
+            if attempt < len(RETRY_DELAYS_SEC) and _is_rate_limited(exc):
+                time.sleep(RETRY_DELAYS_SEC[attempt])
+                attempt += 1
+                continue
+            raise
 
 
 def _repair(text: str) -> str:
-    """One stateless proofreading pass. Returns *text* unchanged when the model's
-    answer drifts past the budget or drops a machine token."""
-    out = _clean_repair(
-        _oneshot(REPAIR_TEMPLATE, text, task="prompt_repair",
-                 max_tokens=_max_tokens_for(min(len(text), 2000)), temperature=0.0)
+    """One stateless proofreading pass. Masks @chips during proofreading and
+    returns *text* unchanged when the model's answer drifts past the budget or
+    drops a machine token."""
+    has_chips = bool(_CHIP_TOKEN_RE.search(text))
+    masked, mapping = _mask_protected_tokens(text) if has_chips else (text, [])
+    instructions = (
+        f"{REPAIR_TEMPLATE}\n\n{REPAIR_MASK_CLAUSE}\n\n只输出修正后的文本本身，不要解释、不要前缀、不要代码围栏。"
+        if mapping
+        else REPAIR_TEMPLATE
     )
-    if not out.strip():
+    cleaned_masked = _clean_repair(
+        _oneshot(
+            instructions,
+            masked,
+            task="prompt_repair",
+            max_tokens=min(8192, int(len(masked) * 1.6 + 0.999) + 256),
+            temperature=0.0,
+        )
+    )
+    out = _unmask_protected_tokens(cleaned_masked, mapping) if mapping else cleaned_masked
+    if not out or not out.strip():
         return text
     drift = abs(len(out) - len(text))
     if drift > max(8, round(len(text) * REPAIR_MAX_DRIFT_RATIO)):
         return text
-    if any(token not in out for token in _TOKEN_RE.findall(text)):
+    if not _enhance_tokens_ok(text, out):
         return text
     return out
 
@@ -250,14 +415,46 @@ def _repair(text: str) -> str:
 def _enhance(text: str) -> str:
     cap = _output_cap_for(len(text))
     blocks = [SYSTEM_TEMPLATE]
-    if _TOKEN_RE.search(text):
-        blocks.append(TOKEN_CLAUSE)
-    blocks.append(f"【输出上限】不超过 {cap} 字符（本次按输入长度自适应，只是天花板）。")
-    out = _strip_fence(_oneshot("\n\n".join(blocks), text, task="prompt_enhancement", max_tokens=_max_tokens_for(cap)))
-    out = _strip_wrapping_quotes(out)
+    has_chips = bool(_CHIP_TOKEN_RE.search(text))
+    has_leading_cmd = bool(_SLASH_CMD_RE.search((text or "").strip()))
+    if has_chips or _slash_references_of(text):
+        blocks.append(TOKEN_CLAUSE_LEADING if has_leading_cmd else TOKEN_CLAUSE)
+    if _is_pure_english_draft(text):
+        blocks.append(
+            f"[Output ceiling] At most {cap} characters (adaptive cap, not a target). "
+            "Keep the output strictly in English matching the draft."
+        )
+    else:
+        blocks.append(f"【输出上限】不超过 {cap} 字符（本次按输入长度自适应，只是天花板）。")
+    out = _clean_enhance(
+        _oneshot("\n\n".join(blocks), text, task="prompt_enhancement", max_tokens=_max_tokens_for(cap))
+    )
     if not out.strip():
         raise RuntimeError(t("enhance.err.empty"))
+    if not _enhance_tokens_ok(text, out):
+        raise RuntimeError(t("enhance.err.chip_lost"))
     return out
+
+
+def run_pipeline(text: str, mode: str = "both") -> str:
+    """Shared execution pipeline for /enhance and POST /enhance.
+
+    In both/copy modes, repair is best-effort (non-fatal errors degrade to
+    enhancing the original draft, matching the desktop button); hard quota /
+    auth failures fail fast instead of burning a second call on the same error.
+    """
+    current = text
+    if mode in {"both", "copy", "fix"} and len(current) <= REPAIR_SKIP_CHARS:
+        should_repair = mode == "fix" or _prose_length_without_chips(current) >= REPAIR_MIN_PROSE_CHARS
+        if should_repair:
+            try:
+                current = _repair(current)
+            except Exception as exc:  # noqa: BLE001
+                if mode == "fix" or _is_hard_quota_or_fatal(exc):
+                    raise
+    if mode != "fix":
+        current = _enhance(current)
+    return current
 
 
 def _handle(raw_args: str, session_id: str = "", **_: object) -> Optional[str]:
@@ -276,16 +473,9 @@ def _handle(raw_args: str, session_id: str = "", **_: object) -> Optional[str]:
         return t("enhance.err.too_long", count=len(args), max=MAX_INPUT_CHARS)
 
     try:
-        text = args
-        # fix = repair ONLY (the HELP promises it); raw = rewrite only. The
-        # original prompt-enhance-cmd excluded fix from the repair branch, so
-        # `/enhance fix <draft>` echoed the draft back untouched.
-        if mode in {"both", "copy", "fix"} and len(text) <= REPAIR_SKIP_CHARS:
-            text = _repair(text)
-        if mode != "fix":
-            text = _enhance(text)
+        text = run_pipeline(args, mode)
         # copy: a fenced block, for clients that put a copy button on code blocks
         # (the plain answer has none, and a phone cannot select inside a bubble).
         return f"```\n{text}\n```" if mode == "copy" else text
     except Exception as exc:  # noqa: BLE001 — surfaced to the chat as the command's answer
-        return t("enhance.fail", detail=f"{type(exc).__name__}: {exc}")
+        return t("enhance.fail", detail=_format_error_detail(exc))

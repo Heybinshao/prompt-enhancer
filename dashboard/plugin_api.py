@@ -152,13 +152,9 @@ def enhance(payload: EnhanceBody) -> dict:
         raise HTTPException(status_code=413, detail=f"draft longer than {core.MAX_INPUT_CHARS} chars")
 
     try:
-        # fix = repair ONLY (see _handle in __init__.py — the original
-        # prompt-enhance-cmd echoed the draft back untouched in fix mode).
-        if mode in {"both", "copy", "fix"} and len(text) <= core.REPAIR_SKIP_CHARS:
-            text = core._repair(text)
-        if mode != "fix":
-            text = core._enhance(text)
+        text = core.run_pipeline(text, mode)
     except Exception as exc:  # noqa: BLE001 — the phone needs a reason it can show
-        raise HTTPException(status_code=502, detail=f"{type(exc).__name__}: {exc}") from exc
+        detail = core._format_error_detail(exc) if hasattr(core, "_format_error_detail") else f"{type(exc).__name__}: {exc}"
+        raise HTTPException(status_code=502, detail=detail) from exc
 
     return {"ok": True, "mode": mode, "text": text, "chars": len(text)}

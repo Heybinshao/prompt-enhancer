@@ -219,6 +219,148 @@ def test_core_prefers_registered_instance():
         del sys.modules["hermes_plugins.prompt_enhancer"]
 
 
+def test_backend_cleanup_and_token_parity():
+    backend = _backend_module()
+    # 嵌套引号不误剥、围栏多块不误剥、增强前缀剥离
+    assert backend._strip_wrapping_quotes("「方案A」优先于「方案B」") == "「方案A」优先于「方案B」"
+    assert backend._strip_wrapping_quotes('"foo" vs "bar"') == '"foo" vs "bar"'
+    assert backend._strip_wrapping_quotes("「整段包裹」") == "整段包裹"
+    assert backend._clean_enhance("```\n改写后：帮我整理报告\n```") == "帮我整理报告"
+    multi = "```py\nx=1\n```\n说明\n```py\ny=2\n```"
+    assert backend._strip_fence(multi) == multi
+    # 路径不误判为 /command，/planner 不蒙混 /plan
+    assert backend._slash_references_of("/opt/demo/a.md 看这个") == []
+    assert backend._slash_references_of("用 /content-drafting 写稿") == ["/content-drafting"]
+    assert not backend._enhance_tokens_ok("/plan 做个方案", "/planner 做个方案")
+    assert backend._enhance_tokens_ok("/plan 做个方案", "/plan 分步执行方案")
+    # 含空格引号路径保真
+    draft = '@file:"/opt/demo/my doc.md" 检查一下'
+    assert backend._enhance_tokens_ok(draft, draft + "结果")
+    assert not backend._enhance_tokens_ok(draft, "检查一下结果")
+    # 输出上限与桌面一致
+    assert backend._output_cap_for(50) == 400
+    assert backend._output_cap_for(300) == 800
+    assert backend._output_cap_for(2000) == 2200
+    assert backend._output_cap_for(5000) == 3000
+
+
+def test_backend_mask_repair_and_enhance_token_guard():
+    backend = _backend_module()
+
+    class _Ctx:
+        llm = object()
+
+        def register_locale(self, lang, pack):
+            from agent.i18n_layers import register_pack
+            register_pack(lang, "core", pack, source="test:prompt-enhancer-b10")
+
+        def register_auxiliary_task(self, *a, **kw):
+            pass
+
+        def register_command(self, *a, **kw):
+            pass
+
+    backend.register(_Ctx())
+    seen_inputs = []
+
+    def fake_oneshot(instructions, user_input, task, max_tokens, temperature=0.3):
+        seen_inputs.append((task, user_input, instructions))
+        if task == "prompt_repair":
+            assert "⟪REF_1⟫" in user_input and "@file:" not in user_input
+            return user_input.replace("绘画", "会话")
+        return '@file:"/a b/c.md" 请帮我检查这个会话的额度。'
+
+    setattr(backend, "_oneshot", fake_oneshot)
+    out = backend.run_pipeline('@file:"/a b/c.md" 帮我看下这个绘画的上下文额度', "both")
+    assert out == '@file:"/a b/c.md" 请帮我检查这个会话的额度。'
+    assert seen_inputs[1][1] == '@file:"/a b/c.md" 帮我看下这个会话的上下文额度'
+
+    # enhance 阶段丢了引用标记 → 拒绝返回坏结果
+    def drop_oneshot(instructions, user_input, task, max_tokens, temperature=0.3):
+        return "请帮我检查这个会话的额度"
+
+    setattr(backend, "_oneshot", drop_oneshot)
+    try:
+        backend._enhance('@file:a.md 帮我检查这个会话的额度')
+    except RuntimeError as exc:
+        assert "引用" in str(exc) or "reference" in str(exc).lower()
+    else:
+        raise AssertionError("丢引用 token 的增强结果应当被拒绝")
+
+
+def test_backend_repair_degrade_and_quota_fail_fast():
+    backend = _backend_module()
+    calls = []
+
+    # 非致命错误在 both 模式下静默降级，直接用原文跑 enhance
+    def transient_fail(instructions, user_input, task, max_tokens, temperature=0.3):
+        calls.append(task)
+        if task == "prompt_repair":
+            raise TimeoutError("repair timed out")
+        return "增强后的最终结果"
+
+    setattr(backend, "_oneshot", transient_fail)
+    assert backend.run_pipeline("这是一段超过八个字的测试草稿", "both") == "增强后的最终结果"
+    assert calls == ["prompt_repair", "prompt_enhancement"]
+
+    # 硬配额耗尽在 step 1 即早停，不白跑 step 2
+    calls.clear()
+    quota_err = RuntimeError("Error code: 429 - {'error': {'code': 'insufficient_quota', 'message': 'Quota exhausted'}}")
+    assert backend._is_hard_quota_or_fatal(quota_err)
+    assert not backend._is_rate_limited(quota_err)
+    assert backend._format_error_detail(quota_err) == "Quota exhausted"
+
+    def quota_fail(instructions, user_input, task, max_tokens, temperature=0.3):
+        calls.append(task)
+        raise quota_err
+
+    setattr(backend, "_oneshot", quota_fail)
+    try:
+        backend.run_pipeline("这是一段超过八个字的测试草稿", "both")
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("硬配额耗尽应直接抛出")
+    assert calls == ["prompt_repair"], f"硬配额应早停，实际调用了 {calls}"
+
+    # 验证 _oneshot 本身对瞬时 429 重试、对硬配额不重试
+    backend2 = _backend_module()
+    attempts = []
+
+    class _FakeRes:
+        text = "ok"
+
+    class _FakeLLM:
+        def __init__(self, mode):
+            self.mode = mode
+
+        def complete(self, **_kw):
+            attempts.append(self.mode)
+            if self.mode == "transient" and len(attempts) == 1:
+                raise RuntimeError("Error code: 429 rate limit")
+            if self.mode == "quota":
+                raise quota_err
+            return _FakeRes()
+
+    orig_sleep = backend2.time.sleep
+    backend2.time.sleep = lambda _s: None
+    try:
+        backend2._LLM = _FakeLLM("transient")
+        assert backend2._oneshot("sys", "usr", "prompt_enhancement", 2048) == "ok"
+        assert len(attempts) == 2
+        attempts.clear()
+        backend2._LLM = _FakeLLM("quota")
+        try:
+            backend2._oneshot("sys", "usr", "prompt_enhancement", 2048)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("quota 错误应抛出")
+        assert len(attempts) == 1
+    finally:
+        backend2.time.sleep = orig_sleep
+
+
 for name, fn in [
     ("B1: 一次写入两个任务（修复 + 增强）", test_writes_both_tasks),
     ("B2: clear 只清辅助模型，不动主模型", test_clear_removes_keys),
@@ -228,6 +370,9 @@ for name, fn in [
     ("B6: 提示词模板与桌面版逐字节一致", test_templates_mirror_desktop),
     ("B7: /enhance 命令处理器（模式/上限/帮助）", test_enhance_command_handler),
     ("B8: HTTP 门优先取已注册实例（防 502）", test_core_prefers_registered_instance),
+    ("B9: 前后端清洗/引号/路径/上限规则一致", test_backend_cleanup_and_token_parity),
+    ("B10: 后端 @file 掩码修复 + enhance 丢 token 拦截", test_backend_mask_repair_and_enhance_token_guard),
+    ("B11: 后端修复降级与硬配额早停", test_backend_repair_degrade_and_quota_fail_fast),
 ]:
     check(name, fn)
 
