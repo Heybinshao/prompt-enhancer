@@ -1,6 +1,6 @@
 # Prompt Enhancer for Hermes
 
-![仓库版本](https://img.shields.io/badge/仓库-v2.7.1-blue) ![官方目录](https://img.shields.io/badge/官方目录-v2.6.0-blue) ![Hermes](https://img.shields.io/badge/Hermes-%E2%89%A5%200.21.6-informational)
+![仓库版本](https://img.shields.io/badge/仓库-v2.7.2-blue) ![官方目录](https://img.shields.io/badge/官方目录-v2.6.0-blue) ![Hermes](https://img.shields.io/badge/Hermes-%E2%89%A5%200.21.6-informational)
 
 【Hermes 插件】把口语草稿变成可执行的结构化提示词。桌面输入框里的 ✨ 按钮，外加 `/enhance` 命令（手机 app / Telegram / 命令行）和 iOS 快捷指令 HTTP 门——四个入口，同一套模板，同一个模型设置。en / 简中 / 繁體。
 
@@ -8,9 +8,13 @@
 
 ## 版本
 
-官方插件目录当前为 **v2.6.0**（2026-11-10 合入，[#149288](https://github.com/NousResearch/hermes-agent/pull/149288)），本仓库已迭代至 **v2.7.1**（目录条目同步前，从 Git 安装可先用上新版）。
+官方插件目录当前为 **v2.6.0**（2026-11-10 合入，[#149288](https://github.com/NousResearch/hermes-agent/pull/149288)），本仓库已迭代至 **v2.7.2**（目录条目同步前，从 Git 安装可先用上新版）。
 
 **还在用老目录版 1.7.1 的**：直接 `hermes plugins update prompt-enhancer` 升级——顺带修复老版在新版 Hermes 上点按钮报「invalid_params」的问题，不用卸载重装。
+
+2.7.2 修复：
+
+- **悬浮高亮圆角对齐**：portal 壳下 ✨ 的悬浮高亮圆角（6px）比工具行官方按钮（10px）方一档，现改用官方同一圆角 token，自动跟随后续调整
 
 2.7.1 修复：
 

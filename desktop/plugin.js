@@ -1398,7 +1398,14 @@ function injectSpinnerStyle() {
   el.textContent = [
     '@keyframes pe-spin{to{transform:rotate(360deg)}}',
     '.pe-model-menu [role="menuitem"]:has(.codicon-add){display:none}',
-    '.pe-model-menu [role="menuitem"]:has(.codicon-settings-gear){display:none}'
+    '.pe-model-menu [role="menuitem"]:has(.codicon-settings-gear){display:none}',
+    // Portal shell styles every composer control row button with the composer
+    // control radius (official rules match .portal-composer-mic/-more/… with
+    // !important); our button only carries GHOST_ICON_BTN's rounded-md, so its
+    // hover highlight read as sharper-cornered than its neighbours. Same token,
+    // same scope; menu content portals outside [data-portal-composer] and is
+    // untouched.
+    ':root[data-shell=portal] [data-portal-composer] [data-prompt-enhancer-anchor] button{border-radius:var(--portal-radius-composer-control)!important}'
   ].join('\n')
   document.head.appendChild(el)
 }
