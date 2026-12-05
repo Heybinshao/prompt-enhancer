@@ -1410,11 +1410,13 @@ function EnhanceButton() {
   const t = usePluginI18n(ID)
   const btnRef = useRef(null)
 
-  // Portal shell only: the mic lives inside the controls group, where the host
-  // exposes no composer slot. Move this trigger's node to the mic's right and
-  // keep it there across re-renders; restore it to its original parent on
-  // unmount or when switching back to classic shell so React's removeChild
-  // never throws NotFoundError.
+  // Portal shell only: the host exposes no composer slot left of the model
+  // pill. Move this trigger's node to the head of the tools row (immediately
+  // left of the model selector, same spot as classic) and keep it there across
+  // re-renders; older hosts that still render the footer-controls row fall
+  // back to the mic's right. Restore to the original parent on unmount or
+  // when switching back to classic shell so React's removeChild never throws
+  // NotFoundError.
   useLayoutEffect(() => {
     const anchor = btnRef.current?.closest?.('[data-prompt-enhancer-anchor]')
     if (!anchor) return
@@ -1434,6 +1436,22 @@ function EnhanceButton() {
         restore()
         return
       }
+      // New portal input: the tools row's first child sits left of the model
+      // pill — the classic spot. Keep head position across host re-renders.
+      const tools = anchor.closest?.('[data-slot="composer-tools"]')
+      if (tools) {
+        const place = () => {
+          if (anchor.parentElement !== tools || anchor.previousElementSibling !== null) {
+            tools.insertBefore(anchor, tools.firstElementChild)
+          }
+        }
+        place()
+        footerMo = new MutationObserver(place)
+        footerMo.observe(tools, { childList: true })
+        return
+      }
+      // Older redesigned row (HUD-era): mic lives inside footer controls; park
+      // to its right.
       const trailing = origParent.closest?.('[data-slot="composer-trailing-actions"]')
         ?? anchor.closest?.('[data-slot="composer-trailing-actions"]')
       const footer = trailing?.querySelector('[data-slot="composer-footer-controls"]')
