@@ -39,7 +39,7 @@ def repo():
     tmp = Path(tempfile.mkdtemp(prefix="pe-api-")) / "config.yaml"
     tmp.write_text("model:\n  default: qoder-cn/qfmodel\n  provider: magpie\n", encoding="utf-8")
     api._config_path = lambda: tmp
-    api._read_tasks = lambda: _tasks_from(tmp)
+    api._load_config = lambda: yaml.safe_load(tmp.read_text(encoding="utf-8")) or {}
     return tmp
 
 
@@ -89,10 +89,19 @@ def test_rejects_half_a_pick():
 
 
 def test_read_roundtrip():
-    repo()
+    path = repo()
     api.set_model({"provider": "p", "model": "m"})
     payload = api.read_model()
     assert payload["tasks"]["prompt_enhancement"] == {"provider": "p", "model": "m"}
+    assert payload["main"] == {"provider": "magpie", "model": "qoder-cn/qfmodel"}
+    # "auto" 哨兵应归一化为空串，不误判为自定义模型
+    path.write_text(
+        "model:\n  default: qoder-cn/qfmodel\n  provider: magpie\n"
+        "auxiliary:\n  prompt_repair:\n    provider: auto\n    model: auto\n",
+        encoding="utf-8",
+    )
+    auto_payload = api.read_model()
+    assert auto_payload["tasks"]["prompt_repair"] == {"provider": "", "model": ""}
 
 
 def test_register_declares_aux_tasks():

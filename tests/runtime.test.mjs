@@ -671,6 +671,23 @@ await testAsync('T36: readPersistedModel 检测分步模型配置 split', async 
   T.setRest(null)
 })
 
+await testAsync('T37: readPersistedModel 同步智能体主模型与清除陈旧 pin（含 auto 归一化）', async () => {
+  T.setPinnedModel({ enabled: true, provider: 'stale', model: 'old-m' })
+  T.setRest(async () => ({
+    ok: true,
+    main: { provider: 'magpie', model: 'workbuddy/glm-5.3-flash' },
+    tasks: {
+      prompt_repair: { provider: 'auto', model: '' },
+      prompt_enhancement: { provider: '', model: '' }
+    }
+  }))
+  const res = await T.readPersistedModel()
+  assert.equal(res.split, false)
+  assert.deepEqual(T.snapshotPin().main, { provider: 'magpie', model: 'workbuddy/glm-5.3-flash' })
+  assert.equal(T.snapshotPin().pinned.enabled, false)
+  T.setRest(null)
+})
+
 // ── 汇总 ──
 let fail = 0
 for (const [name, r] of results) {

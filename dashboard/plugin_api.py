@@ -8,7 +8,7 @@ Two jobs:
    no gateway restart, no plugin reload, and it survives Hermes updates because
    it is the user's own config file.
 
-   GET  /model  → { ok, tasks: {prompt_repair: {provider, model}, prompt_enhancement: {...}} }
+   GET  /model  → { ok, tasks: {prompt_repair: {provider, model}, prompt_enhancement: {...}}, main: {provider, model} }
    POST /model  → {provider, model} pins both tasks; {"clear": true} removes the pin.
 
 2. The ``POST /enhance`` HTTP door (merged from prompt-enhance-cmd): the slash
@@ -52,26 +52,55 @@ def _write(key_path: str, value: Any) -> None:
     write_config_key(_config_path(), key_path, value)
 
 
-def _read_tasks() -> dict[str, dict[str, str]]:
+def _load_config() -> dict[str, Any]:
     from hermes_cli.config import load_config_readonly
 
-    config = load_config_readonly() or {}
-    aux = config.get("auxiliary") if isinstance(config, dict) else None
+    config = load_config_readonly()
+    return config if isinstance(config, dict) else {}
+
+
+def _clean_slot_value(value: Any) -> str:
+    text = str(value or "").strip()
+    return "" if text.lower() == "auto" else text
+
+
+def _read_main_model(config: dict[str, Any] | None = None) -> dict[str, str]:
+    cfg = _load_config() if config is None else config
+    model_cfg = cfg.get("model") if isinstance(cfg, dict) else None
+    if isinstance(model_cfg, dict):
+        return {
+            "provider": _clean_slot_value(model_cfg.get("provider")),
+            "model": _clean_slot_value(model_cfg.get("default")),
+        }
+    if isinstance(model_cfg, str):
+        return {"provider": "", "model": _clean_slot_value(model_cfg)}
+    return {"provider": "", "model": ""}
+
+
+def _read_tasks(config: dict[str, Any] | None = None) -> dict[str, dict[str, str]]:
+    cfg = _load_config() if config is None else config
+    aux = cfg.get("auxiliary") if isinstance(cfg, dict) else None
     aux = aux if isinstance(aux, dict) else {}
-    out: dict[str, dict[str, str]] = {}
+    tasks: dict[str, dict[str, str]] = {}
     for task in TASKS:
         block = aux.get(task)
         block = block if isinstance(block, dict) else {}
-        out[task] = {
-            "provider": str(block.get("provider") or ""),
-            "model": str(block.get("model") or ""),
+        tasks[task] = {
+            "provider": _clean_slot_value(block.get("provider")),
+            "model": _clean_slot_value(block.get("model")),
         }
-    return out
+    return tasks
+
+
+def _read_model_state() -> tuple[dict[str, dict[str, str]], dict[str, str]]:
+    cfg = _load_config()
+    return _read_tasks(cfg), _read_main_model(cfg)
 
 
 @router.get("/model")
 def read_model() -> dict:
-    return {"ok": True, "tasks": _read_tasks()}
+    tasks, main = _read_model_state()
+    return {"ok": True, "tasks": tasks, "main": main}
 
 
 @router.post("/model")
@@ -92,7 +121,8 @@ def set_model(payload: dict = Body(default_factory=dict)) -> dict:
             _write(f"{prefix}.provider", provider)
             _write(f"{prefix}.model", model)
 
-    return {"ok": True, "cleared": clear, "tasks": _read_tasks()}
+    tasks, main = _read_model_state()
+    return {"ok": True, "cleared": clear, "tasks": tasks, "main": main}
 
 
 # ── POST /enhance HTTP door (merged from prompt-enhance-cmd) ────────────────

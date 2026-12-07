@@ -57,7 +57,7 @@ const SYSTEM_TEMPLATE = `你是提示词改写器。用户消息的全部内容�
 
 按优先级从上往下补，取草稿最缺的一两层就停；草稿已写清的层不重写：
 1. 输出形式——结果长什么样：格式、粒度、要不要举例
-2. 验收判据——什么算做对；只有草稿存在会导致做错对象的歧义时，才写明"遇到 X 先确认"
+2. 验收判据——什么算做对；只有草稿存在会导致做错对象的歧义时，才写明"遇到 X 先确认"；若是核查、排查或评审类任务，补明证据门槛、明确判定（成立/不成立/未复现）与反证检查
 3. 上下文——只补草稿已暗示但没写全的信息，不引入草稿没有的事实
 4. 执行步骤——只有多步任务才拆步骤
 短草稿通常只需要第 1 项。
@@ -680,6 +680,7 @@ function enhanceKeybindContributions(labels) {
 let storageApi = null
 let pinnedModel = { enabled: false, provider: '', model: '' }
 let splitTasks = null // { repair: {provider,model}, enhancement: {provider,model} } when configured differently
+let configuredMain = { provider: '', model: '' } // agent's config.yaml main model (what unpinned llm.oneshot actually runs)
 let hostRejectsProfile = false
 const pinListeners = new Set()
 const PIN_KEY = 'enhanceModel'
@@ -702,7 +703,7 @@ function pinComplete(pin) {
 }
 
 function snapshotPin() {
-  return { pinned: pinnedModel, split: splitTasks }
+  return { pinned: pinnedModel, split: splitTasks, main: configuredMain }
 }
 
 function emitPin() {
@@ -727,13 +728,27 @@ let restApi = null
 // A desktop-only install (no dashboard/) cannot write config.yaml.
 let keepLocalOnly = true
 
+function normalizeModelSlot(v) {
+  if (!v || typeof v !== 'object') return { provider: '', model: '' }
+  const provider = typeof v.provider === 'string' ? v.provider.trim() : ''
+  const model = typeof v.model === 'string' ? v.model.trim() : ''
+  return {
+    provider: provider.toLowerCase() === 'auto' ? '' : provider,
+    model: model.toLowerCase() === 'auto' ? '' : model
+  }
+}
+
 async function persistModel(provider, model) {
   if (typeof restApi !== 'function') return false
   try {
-    await restApi('/model', {
+    const res = await restApi('/model', {
       method: 'POST',
       body: provider && model ? { provider, model } : { clear: true }
     })
+    if (res && res.main && typeof res.main === 'object') {
+      configuredMain = normalizeModelSlot(res.main)
+      emitPin()
+    }
     return true
   } catch (e) {
     console.error('[prompt-enhancer] writing auxiliary model to config failed:', e)
@@ -771,19 +786,38 @@ async function readPersistedModel() {
     const res = await restApi('/model')
     const tasks = res && res.tasks
     if (!tasks) return null
-    const repair = tasks.prompt_repair || { provider: '', model: '' }
-    const enhancement = tasks.prompt_enhancement || { provider: '', model: '' }
+    const repair = normalizeModelSlot(tasks.prompt_repair)
+    const enhancement = normalizeModelSlot(tasks.prompt_enhancement)
     const split = taskKey(repair) !== taskKey(enhancement)
     splitTasks = split ? { repair, enhancement } : null
+    if (res.main && typeof res.main === 'object') {
+      configuredMain = normalizeModelSlot(res.main)
+    }
+    const has = Boolean(enhancement.provider && enhancement.model)
+    if (has && (pinnedModel.provider !== enhancement.provider || pinnedModel.model !== enhancement.model || !pinnedModel.enabled)) {
+      pinnedModel = { enabled: true, provider: enhancement.provider, model: enhancement.model }
+      try { storageApi?.set(PIN_KEY, pinnedModel) } catch { /* best-effort */ }
+    } else if (!has && pinnedModel.enabled) {
+      pinnedModel = { enabled: false, provider: '', model: '' }
+      try { storageApi?.set(PIN_KEY, pinnedModel) } catch { /* best-effort */ }
+    }
     emitPin()
-    return { ...enhancement, repair, enhancement, split }
+    return { ...enhancement, repair, enhancement, split, main: configuredMain }
   } catch {
     return null
   }
 }
 
+function modelLabel(m) {
+  if (!m) return ''
+  const provider = typeof m.provider === 'string' ? m.provider.trim() : ''
+  const model = typeof m.model === 'string' ? m.model.trim() : ''
+  if (provider && model) return `${provider} · ${model}`
+  return model
+}
+
 function pinLabel(pin) {
-  return pin ? `${pin.provider} · ${pin.model}` : ''
+  return modelLabel(pin)
 }
 
 // The button's OWN composer editor. Both live inside the surface wrapper
@@ -1494,12 +1528,26 @@ function EnhanceButton() {
   // composer's button so the tooltip can never disagree with what the next call
   // will actually use.
   const [pin, setPin] = useState(snapshotPin)
-  // Main model's name for the "default" status line. host.state.model is a live
-  // atom and .listen() does not replay, so seed from .get().
+  // Fallback model name for desktop-only installs (no backend half): host.state.model
+  // tracks the current session/composer model, whereas the live backend route uses
+  // config.yaml's configured main model (`pin.main` from GET /model).
   const [mainModel, setMainModel] = useState(() => host.state?.model?.get?.() || '')
   useEffect(() => {
     const unbind = host.state?.model?.listen?.((next) => setMainModel(next || ''))
     return () => { if (typeof unbind === 'function') unbind() }
+  }, [])
+  // Keep configuredMain / pinnedModel / splitTasks synced with config.yaml on
+  // mount and across profile switches (so unpinned display & fatal-error fast-fail
+  // never show a stale profile's settings).
+  useEffect(() => {
+    void readPersistedModel()
+    const sync = () => { void readPersistedModel() }
+    const u1 = host.state?.profile?.listen?.(sync)
+    const u2 = host.state?.focusedSessionProfile?.listen?.(sync)
+    return () => {
+      if (typeof u1 === 'function') u1()
+      if (typeof u2 === 'function') u2()
+    }
   }, [])
   const [menuOpen, setMenuOpen] = useState(false)
   // Which session/profile the OPEN menu belongs to: the catalog is per profile,
@@ -1715,12 +1763,14 @@ function EnhanceButton() {
   // surface both explicitly so the user knows picking here will unify them.
   const isPinned = pinComplete(pin.pinned)
   const isSplit = Boolean(pin.split)
+  const configuredMainLabel = modelLabel(pin.main)
+  const defaultMainLabel = configuredMainLabel || (keepLocalOnly ? mainModel : '') || '—'
   const statusTitle = isSplit
     ? t('menu.statusSplitTitle')
     : (isPinned ? t('menu.statusPinTitle') : t('menu.statusMainTitle'))
   const statusValue = isSplit
     ? t('menu.splitValue', pin.split.repair?.model || '', pin.split.enhancement?.model || '')
-    : (isPinned ? pinLabel(pin.pinned) : (mainModel || '—'))
+    : (isPinned ? pinLabel(pin.pinned) : defaultMainLabel)
 
   return jsx(DropdownMenu, {
     open: menuOpen,
@@ -1738,16 +1788,7 @@ function EnhanceButton() {
         })
         // config.yaml is the source of truth (it can be edited by hand or by
         // Hermes' own auxiliary settings); mirror it into the display on open.
-        void readPersistedModel().then((task) => {
-          if (!task) return
-          const has = Boolean(task.provider && task.model)
-          const cur = pinnedModel
-          if (has && (cur.provider !== task.provider || cur.model !== task.model)) {
-            setPinnedModel({ enabled: true, provider: task.provider, model: task.model })
-          } else if (!has && cur.enabled) {
-            setPinnedModel({ enabled: false, provider: '', model: '' })
-          }
-        })
+        void readPersistedModel()
         setMenuOpen(true)
       }
     },
@@ -1888,6 +1929,7 @@ export default {
     keepLocalOnly = restApi === null
     pinnedModel = loadPin()
     splitTasks = null
+    configuredMain = { provider: '', model: '' }
     hostRejectsProfile = false
     // Two windows share one localStorage but not one module: mirror the other
     // window's writes instead of showing a stale default there. (Was `defaultPin

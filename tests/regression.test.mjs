@@ -277,9 +277,9 @@ test('R11e: 选模型 = 写配置并即时显示，菜单保持打开，状态�
   assert.ok(!/oncePin/.test(src), '「本次」记录必须彻底删除')
   const s2 = src.indexOf('const isPinned = pinComplete(pin.pinned)')
   assert.ok(s2 > 0, '状态行必须读固定记录')
-  const sb = src.slice(s2, s2 + 400)
+  const sb = src.slice(s2, s2 + 520)
   assert.ok(/isPinned \? pinLabel\(pin\.pinned\)/.test(sb), '已固定时第二行显示自定义模型名')
-  assert.ok(/mainModel \|\| '—'/.test(sb), '未固定时第二行显示主模型名')
+  assert.ok(/configuredMainLabel/.test(sb) && /defaultMainLabel/.test(sb), '未固定时第二行优先显示配置主模型名')
 })
 
 test('R20: 多 profile 接线——菜单按会话 profile 拉、裸请求带 profile', () => {
