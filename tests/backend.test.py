@@ -37,7 +37,7 @@ def check(name, fn):
 
 def repo():
     tmp = Path(tempfile.mkdtemp(prefix="pe-api-")) / "config.yaml"
-    tmp.write_text("model:\n  default: qoder-cn/qfmodel\n  provider: magpie\n", encoding="utf-8")
+    tmp.write_text("model:\n  default: demo/main-model\n  provider: demo-gateway\n", encoding="utf-8")
     api._config_path = lambda: tmp
     api._load_config = lambda: yaml.safe_load(tmp.read_text(encoding="utf-8")) or {}
     return tmp
@@ -55,18 +55,18 @@ def _tasks_from(path: Path):
 
 def test_writes_both_tasks():
     path = repo()
-    api.set_model({"provider": "magpie", "model": "m1"})
+    api.set_model({"provider": "demo-gateway", "model": "m1"})
     cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
     for task in ("prompt_repair", "prompt_enhancement"):
-        assert cfg["auxiliary"][task]["provider"] == "magpie", f"{task} provider 未写入"
+        assert cfg["auxiliary"][task]["provider"] == "demo-gateway", f"{task} provider 未写入"
         assert cfg["auxiliary"][task]["model"] == "m1", f"{task} model 未写入"
     # 原有配置不受影响
-    assert cfg["model"]["default"] == "qoder-cn/qfmodel"
+    assert cfg["model"]["default"] == "demo/main-model"
 
 
 def test_clear_removes_keys():
     path = repo()
-    api.set_model({"provider": "magpie", "model": "m1"})
+    api.set_model({"provider": "demo-gateway", "model": "m1"})
     api.set_model({"clear": True})
     cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     aux = cfg.get("auxiliary") or {}
@@ -74,12 +74,12 @@ def test_clear_removes_keys():
         block = aux.get(task) or {}
         assert not block.get("provider"), f"{task} provider 未清除"
         assert not block.get("model"), f"{task} model 未清除"
-    assert cfg["model"]["default"] == "qoder-cn/qfmodel", "clear 不得动主模型"
+    assert cfg["model"]["default"] == "demo/main-model", "clear 不得动主模型"
 
 
 def test_rejects_half_a_pick():
     repo()
-    for bad in ({"provider": "magpie"}, {"model": "m1"}, {}):
+    for bad in ({"provider": "demo-gateway"}, {"model": "m1"}, {}):
         try:
             api.set_model(bad)
         except Exception as exc:  # HTTPException
@@ -93,10 +93,10 @@ def test_read_roundtrip():
     api.set_model({"provider": "p", "model": "m"})
     payload = api.read_model()
     assert payload["tasks"]["prompt_enhancement"] == {"provider": "p", "model": "m"}
-    assert payload["main"] == {"provider": "magpie", "model": "qoder-cn/qfmodel"}
+    assert payload["main"] == {"provider": "demo-gateway", "model": "demo/main-model"}
     # "auto" 哨兵应归一化为空串，不误判为自定义模型
     path.write_text(
-        "model:\n  default: qoder-cn/qfmodel\n  provider: magpie\n"
+        "model:\n  default: demo/main-model\n  provider: demo-gateway\n"
         "auxiliary:\n  prompt_repair:\n    provider: auto\n    model: auto\n",
         encoding="utf-8",
     )
@@ -104,35 +104,40 @@ def test_read_roundtrip():
     assert auto_payload["tasks"]["prompt_repair"] == {"provider": "", "model": ""}
 
 
-def test_register_declares_aux_tasks():
-    # 新版 Hermes 网关拒绝未注册的 task 名（unknown auxiliary task），
-    # register() 必须把两个槽位都声明出来，缺一个按钮就报 invalid_params。
-    registered = []
-    locales = []
+def test_sdk_declarations():
+    # 新版 Hermes 网关拒绝未注册的 task 名（unknown auxiliary task），两个槽位必须
+    # 声明出来；/enhance 命令也要注册。声明走 hermes_sdk（catalog CI 只认这条）。
+    from hermes_sdk.commands import AuxiliaryTask, SlashCommand
 
-    class FakeCtx:
-        llm = object()  # captured into _LLM at register
+    backend = _backend_module()
+    extensions = backend.plugin.extensions
+    aux = {item.name: item for item in extensions if isinstance(item, AuxiliaryTask)}
+    assert sorted(aux) == ["prompt_enhancement", "prompt_repair"]
+    for item in aux.values():
+        assert item.display_name.strip() and item.description.strip()
+    commands = {item.name: item for item in extensions if isinstance(item, SlashCommand)}
+    assert list(commands) == ["enhance"]
+    assert commands["enhance"].args_hint == "<draft>"
+    assert callable(backend.plugin.initializer)
+    # legacy register(ctx) 会盖过 SDK 声明并被 CI 拒绝，不许残留
+    assert not hasattr(backend, "register")
 
-        def register_locale(self, lang, pack):
-            locales.append((lang, sorted(pack)))
 
-        def register_auxiliary_task(self, key, **_kw):
-            registered.append(key)
+def test_setup_captures_and_releases_services():
+    backend = _backend_module()
+    sentinel_llm = object()
 
-        def register_command(self, *a, **kw):  # merged /enhance — captured, not run
-            registered.append(f"cmd:{a[0] if a else kw.get('name')}")
+    class _Services:
+        llm = sentinel_llm
+        host_settings = None
 
-    import importlib.util as _ilu
-    _spec = _ilu.spec_from_file_location("pe_backend", ROOT / "__init__.py")
-    assert _spec is not None and _spec.loader is not None
-    _mod = _ilu.module_from_spec(_spec)
-    _spec.loader.exec_module(_mod)
-    _mod.register(FakeCtx())
-    assert sorted(registered) == ["cmd:enhance", "prompt_enhancement", "prompt_repair"]
-    # i18n: English base + zh layer, both packs registered
-    assert sorted(lang for lang, _keys in locales) == ["en", "zh"]
-    for _lang, keys in locales:
-        assert "enhance.help" in keys and "aux.prompt_repair.name" in keys
+    class _SetupCtx:
+        services = _Services()
+
+    cleanup = backend.plugin.initializer(_SetupCtx())
+    assert backend._LLM is sentinel_llm and backend._SERVICES is _SetupCtx.services
+    cleanup()
+    assert backend._LLM is None and backend._SERVICES is None
 
 
 def _backend_module():
@@ -157,50 +162,64 @@ def test_templates_mirror_desktop():
         assert getattr(backend, py_const) == m.group(1), f"{py_const} 与桌面版模板漂移了"
 
 
+def _sdk_host(backend, responder, language=None):
+    from hermes_sdk.testing import FakeLlm, FakeServices, TestHost
+
+    class _HostSettings:
+        def get(self, key):
+            assert key == "display.language", key
+            return language
+
+    services = FakeServices(
+        llm=FakeLlm(responder),
+        host_settings=_HostSettings() if language else None,
+    )
+    return TestHost(backend.plugin, services=services)
+
+
 def test_enhance_command_handler():
+    # 走真 hermes_sdk 测试宿：setup → 声明绑定 → /enhance 命令，全程不碰真实配置。
     backend = _backend_module()
-
-    class _Ctx:
-        llm = object()
-
-        def register_locale(self, lang, pack):
-            # 走真层——agent.i18n.t 的 core surface 读的就是这里注册的包
-            from agent.i18n_layers import register_pack
-
-            register_pack(lang, "core", pack, source="test:prompt-enhancer")
-
-        def register_auxiliary_task(self, *a, **kw):
-            pass
-
-        def register_command(self, *a, **kw):
-            pass
-
-    backend.register(_Ctx())  # 注册 i18n 包——t() 才能解析，否则回落裸 key
     calls = []
 
-    def fake_oneshot(instructions, user_input, task, max_tokens, temperature=0.3):
+    def responder(messages, task, **_kw):
         calls.append(task)
-        return f"处理后的文本（{len(user_input)} 字输入）"
+        user = messages[-1]["content"]
+        if task == "prompt_repair":
+            return user  # 逐字返回 → 通过漂移护栏
+        return f"处理后的文本（{len(user)} 字输入）"
 
-    setattr(backend, "_oneshot", fake_oneshot)
-    # 空参 → 帮助（跟宿主语言走）
-    assert backend._handle("") == backend.t("enhance.help")
-    # both 模式：修复 + 改写，两次调用
-    out = backend._handle("帮我写一封邮件给老师请假")
-    assert calls == ["prompt_repair", "prompt_enhancement"]
-    assert "处理后的文本" in out
-    # fix 模式：只修复，一次调用
-    calls.clear()
-    out = backend._handle("fix 拼音错字测试")
-    assert calls == ["prompt_repair"]
-    # copy 模式：结果包代码围栏
-    calls.clear()
-    out = backend._handle("copy 内容")
-    assert out.startswith("```\n") and out.endswith("\n```")
-    # 超长草稿：拒绝且不调用模型
-    calls.clear()
-    out = backend._handle("x" * (backend.MAX_INPUT_CHARS + 1))
-    assert "8001" in out and "8000" in out and calls == []
+    with _sdk_host(backend, responder, language="zh") as host:
+        assert backend._LLM is not None  # setup 拿到了这个 profile 的 LLM 门
+        # 空参 → 帮助（跟 host_settings 里的 display.language 走）
+        assert host.run_command("enhance", "") == backend._ENHANCE_I18N["zh"]["enhance.help"]
+        # both 模式：修复 + 改写，两次调用
+        out = host.run_command("enhance", "帮我写一封邮件给老师请假")
+        assert calls == ["prompt_repair", "prompt_enhancement"]
+        assert "处理后的文本" in out
+        # fix 模式：只修复，一次调用
+        calls.clear()
+        host.run_command("enhance", "fix 拼音错字测试")
+        assert calls == ["prompt_repair"]
+        # copy 模式：结果包代码围栏
+        calls.clear()
+        out = host.run_command("enhance", "copy 内容")
+        assert out.startswith("```\n") and out.endswith("\n```")
+        # 超长草稿：拒绝且不调用模型
+        calls.clear()
+        out = host.run_command("enhance", "x" * (backend.MAX_INPUT_CHARS + 1))
+        assert "8001" in out and "8000" in out and calls == []
+
+
+def test_enhance_command_falls_back_to_english():
+    backend = _backend_module()
+
+    def responder(messages, task, **_kw):
+        return messages[-1]["content"]
+
+    with _sdk_host(backend, responder, language=None) as host:
+        # 没有 host_settings（或语言不在 zh 别名表）→ 英文基线
+        assert host.run_command("enhance", "") == backend._ENHANCE_I18N["en"]["enhance.help"]
 
 
 def test_core_prefers_registered_instance():
@@ -255,24 +274,9 @@ def test_backend_cleanup_and_token_parity():
 
 def test_backend_mask_repair_and_enhance_token_guard():
     backend = _backend_module()
-
-    class _Ctx:
-        llm = object()
-
-        def register_locale(self, lang, pack):
-            from agent.i18n_layers import register_pack
-            register_pack(lang, "core", pack, source="test:prompt-enhancer-b10")
-
-        def register_auxiliary_task(self, *a, **kw):
-            pass
-
-        def register_command(self, *a, **kw):
-            pass
-
-    backend.register(_Ctx())
     seen_inputs = []
 
-    def fake_oneshot(instructions, user_input, task, max_tokens, temperature=0.3):
+    def fake_oneshot(instructions, user_input, task, max_tokens, temperature=0.3, *, services=None):
         seen_inputs.append((task, user_input, instructions))
         if task == "prompt_repair":
             assert "⟪REF_1⟫" in user_input and "@file:" not in user_input
@@ -285,7 +289,7 @@ def test_backend_mask_repair_and_enhance_token_guard():
     assert seen_inputs[1][1] == '@file:"/a b/c.md" 帮我看下这个会话的上下文额度'
 
     # enhance 阶段丢了引用标记 → 拒绝返回坏结果
-    def drop_oneshot(instructions, user_input, task, max_tokens, temperature=0.3):
+    def drop_oneshot(instructions, user_input, task, max_tokens, temperature=0.3, *, services=None):
         return "请帮我检查这个会话的额度"
 
     setattr(backend, "_oneshot", drop_oneshot)
@@ -302,7 +306,7 @@ def test_backend_repair_degrade_and_quota_fail_fast():
     calls = []
 
     # 非致命错误在 both 模式下静默降级，直接用原文跑 enhance
-    def transient_fail(instructions, user_input, task, max_tokens, temperature=0.3):
+    def transient_fail(instructions, user_input, task, max_tokens, temperature=0.3, *, services=None):
         calls.append(task)
         if task == "prompt_repair":
             raise TimeoutError("repair timed out")
@@ -319,7 +323,7 @@ def test_backend_repair_degrade_and_quota_fail_fast():
     assert not backend._is_rate_limited(quota_err)
     assert backend._format_error_detail(quota_err) == "Quota exhausted"
 
-    def quota_fail(instructions, user_input, task, max_tokens, temperature=0.3):
+    def quota_fail(instructions, user_input, task, max_tokens, temperature=0.3, *, services=None):
         calls.append(task)
         raise quota_err
 
@@ -375,9 +379,11 @@ for name, fn in [
     ("B2: clear 只清辅助模型，不动主模型", test_clear_removes_keys),
     ("B3: 只有一半的请求被 400 拒绝", test_rejects_half_a_pick),
     ("B4: 读回与写入一致", test_read_roundtrip),
-    ("B5: register 声明两个辅助任务槽位 + /enhance 命令", test_register_declares_aux_tasks),
+    ("B5: hermes_sdk 声明两个辅助任务槽位 + /enhance 命令", test_sdk_declarations),
+    ("B5b: setup 接住 profile 服务并在卸载时释放", test_setup_captures_and_releases_services),
     ("B6: 提示词模板与桌面版逐字节一致", test_templates_mirror_desktop),
-    ("B7: /enhance 命令处理器（模式/上限/帮助）", test_enhance_command_handler),
+    ("B7: /enhance 命令处理器（SDK 宿主实跑：模式/上限/帮助）", test_enhance_command_handler),
+    ("B7b: 无宿主语言设置时回落英文基线", test_enhance_command_falls_back_to_english),
     ("B8: HTTP 门优先取已注册实例（防 502）", test_core_prefers_registered_instance),
     ("B9: 前后端清洗/引号/路径/上限规则一致", test_backend_cleanup_and_token_parity),
     ("B10: 后端 @file 掩码修复 + enhance 丢 token 拦截", test_backend_mask_repair_and_enhance_token_guard),

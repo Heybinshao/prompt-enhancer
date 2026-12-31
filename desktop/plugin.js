@@ -1084,7 +1084,7 @@ async function repairAndApply(c, sessionId, text, st, seq, onRetry, glossary, pr
 // exactly like the plain-click path — this is a real result, not a preview.
 async function runRepairOnly(btnEl, onPhase, onRetry) {
   const c = sdkComposer()
-  if (!c) return tNotify('error', 'notify.failed', 'requires Hermes ≥ 0.21.6 (composer draft API + model catalog)')
+  if (!c) return tNotify('error', 'notify.failed', 'requires Hermes ≥ 1.1.0 (hermes_sdk + composer draft API + model catalog)')
   const editor = resolveEditor(btnEl)
   if (!editor) return tNotify('error', 'notify.noEditor')
   if (!editor.isContentEditable) return tNotify('error', 'notify.notEditable')
@@ -1120,7 +1120,7 @@ async function runRepairOnly(btnEl, onPhase, onRetry) {
 
 async function runEnhance(btnEl, onPhase, onRetry, opts) {
   const c = sdkComposer()
-  if (!c) return tNotify('error', 'notify.failed', 'requires Hermes ≥ 0.21.6 (composer draft API + model catalog)')
+  if (!c) return tNotify('error', 'notify.failed', 'requires Hermes ≥ 1.1.0 (hermes_sdk + composer draft API + model catalog)')
   const editor = resolveEditor(btnEl)
   if (!editor) return tNotify('error', 'notify.noEditor')
   if (!editor.isContentEditable) return tNotify('error', 'notify.notEditable')

@@ -8,24 +8,31 @@ half carries everything that must run host-side:
   (``unknown auxiliary task``), so both must exist as registered slots;
 - the ``/enhance`` slash command — the official mobile app, Telegram and the
   TUI load no renderer plugins, so the same two prompt templates live here
-  behind a command the host answers (``ctx.register_command``);
+  behind a command the host answers (``plugin.command``);
 - the routes in ``dashboard/plugin_api.py``: the model-choice writer (a renderer
   cannot write ``config.yaml``) and the ``POST /enhance`` HTTP door for iOS
   Shortcuts.
 
-Strings here follow the host language through the core i18n layer: English is
-the base (``agent.i18n.t`` falls back to it), Simplified Chinese ships as a
-locale pack — the catalog UI is English-first.
+Strings here follow the serving profile's language through the public
+``services.host_settings`` door (``display.language``): English is the base,
+Simplified Chinese ships in ``_ENHANCE_I18N`` — the catalog UI is
+English-first, and the two auxiliary task labels are declared in English
+because ``plugin.auxiliary_task`` takes static text.
 
 The prompt templates are kept byte-for-byte in step with ``desktop/plugin.js``
 (that file is the source of truth; ``tests/backend.test.py`` guards the sync).
-Model calls go through the public ``ctx.llm.complete`` with our own registered
-``task`` slots — never the private oneshot helper.
+Model calls go through the public ``services.llm.complete`` with our own
+``plugin.auxiliary_task`` slots — never the private oneshot helper.
+
+Everything host-side is declared on the public ``hermes_sdk`` API (a
+module-level ``plugin`` object); Hermes imports nothing else from this module.
 """
 
 from __future__ import annotations
 
-from agent.i18n import t
+from collections.abc import Callable
+
+from hermes_sdk import CommandContext, Plugin, SetupContext
 
 # i18n packs: English base + Simplified Chinese layer (catalog UI is
 # English-first; zh resolves through display.language at call time).
@@ -47,41 +54,65 @@ _ENHANCE_I18N = {
         "enhance.err.empty": "模型返回了空内容，再试一次？",
         "enhance.err.chip_lost": "改写结果丢了引用标记（@file / /skill），已保留你的原文。",
         "enhance.fail": "增强失败：{detail}",
-        "aux.prompt_repair.name": "提示词修复",
-        "aux.prompt_repair.description": "prompt-enhancer 第一步：修正常见笔误与口语句",
-        "aux.prompt_enhancement.name": "提示词增强",
-        "aux.prompt_enhancement.description": "prompt-enhancer 第二步：把提示词改写成模型更易执行的版本",
     },
 }
 
-# ctx.llm, captured at register — the public route for our own aux task slots.
+# Simplified Chinese aliases Hermes maps to the zh catalog; anything else stays
+# on the English base, exactly like the old locale pack fallback.
+_ZH_LANGUAGES = frozenset({"zh", "zh-cn", "zh-hans", "zh-sg", "chinese", "mandarin"})
+
+
+def _t(services, key: str, **fmt: object) -> str:
+    """Message lookup in the serving profile's language via the public host_settings door."""
+    current = services if services is not None else _SERVICES
+    try:
+        raw = current.host_settings.get("display.language") if current is not None else None
+    except Exception:  # noqa: BLE001 — no host settings bound → English base
+        raw = None
+    lang = str(raw or "").strip().lower().replace("_", "-")
+    table = _ENHANCE_I18N["zh"] if lang in _ZH_LANGUAGES else _ENHANCE_I18N["en"]
+    text = table.get(key) or _ENHANCE_I18N["en"].get(key) or key
+    if not fmt:
+        return text
+    try:
+        return text.format(**fmt)
+    except (KeyError, IndexError, ValueError):
+        return text
+
+
+# The serving profile's LLM door + services, captured at setup. The /enhance
+# command uses its own invocation context; the HTTP door (dashboard/plugin_api.py)
+# reopens this module's instance through _LLM.
 _LLM = None
+_SERVICES = None
+
+plugin = Plugin()
+
+plugin.auxiliary_task(
+    "prompt_repair",
+    display_name=_ENHANCE_I18N["en"]["aux.prompt_repair.name"],
+    description=_ENHANCE_I18N["en"]["aux.prompt_repair.description"],
+)
+plugin.auxiliary_task(
+    "prompt_enhancement",
+    display_name=_ENHANCE_I18N["en"]["aux.prompt_enhancement.name"],
+    description=_ENHANCE_I18N["en"]["aux.prompt_enhancement.description"],
+)
 
 
-def register(ctx) -> None:
-    global _LLM
-    _LLM = ctx.llm
-    for lang, pack in _ENHANCE_I18N.items():
-        try:
-            ctx.register_locale(lang, pack)
-        except Exception as exc:  # noqa: BLE001 — i18n failure must not break the plugin load
-            print(f"[prompt-enhancer] locale pack '{lang}' not registered: {type(exc).__name__}: {exc}")
-    ctx.register_auxiliary_task(
-        "prompt_repair",
-        display_name=t("aux.prompt_repair.name"),
-        description=t("aux.prompt_repair.description"),
-    )
-    ctx.register_auxiliary_task(
-        "prompt_enhancement",
-        display_name=t("aux.prompt_enhancement.name"),
-        description=t("aux.prompt_enhancement.description"),
-    )
-    ctx.register_command(
-        "enhance",
-        handler=_handle,
-        description="Rewrite a draft into a structured prompt (repair typos first). Works from any client.",
-        args_hint="<draft>",
-    )
+@plugin.setup
+def setup(ctx: SetupContext) -> Callable[[], None]:
+    """Keep this activation's services for the module-level doors; drop them on unload."""
+    global _LLM, _SERVICES
+    _LLM = ctx.services.llm
+    _SERVICES = ctx.services
+
+    def cleanup() -> None:
+        global _LLM, _SERVICES
+        _LLM = None
+        _SERVICES = None
+
+    return cleanup
 
 
 # ── /enhance command core (merged from prompt-enhance-cmd) ──────────────────
@@ -171,7 +202,7 @@ REPAIR_MASK_CLAUSE = (
     "不要修改、删除、复制或翻译。"
 )
 
-HELP_KEY = "enhance.help"  # resolved through t() at call time — follows the host language
+HELP_KEY = "enhance.help"  # resolved through _t() at call time — follows the serving profile language
 
 # ── cleanup & guardrails (mirror of desktop/plugin.js) ──────────────────────
 
@@ -355,14 +386,23 @@ def _max_tokens_for(cap: int) -> int:
     return min(6144, max(2048, round(cap * 2)))
 
 
-def _oneshot(instructions: str, user_input: str, task: str, max_tokens: int, temperature: float = 0.3) -> str:
-    """Public route only: ``ctx.llm.complete`` with our own registered task slot."""
-    if _LLM is None:
+def _oneshot(
+    instructions: str,
+    user_input: str,
+    task: str,
+    max_tokens: int,
+    temperature: float = 0.3,
+    *,
+    services=None,
+) -> str:
+    """Public route only: ``services.llm.complete`` with our own registered task slot."""
+    llm = services.llm if services is not None else _LLM
+    if llm is None:
         raise RuntimeError("prompt-enhancer is not registered yet — no LLM door")
     attempt = 0
     while True:
         try:
-            result = _LLM.complete(
+            reply = llm.complete(
                 messages=[
                     {"role": "system", "content": instructions},
                     {"role": "user", "content": user_input},
@@ -372,7 +412,8 @@ def _oneshot(instructions: str, user_input: str, task: str, max_tokens: int, tem
                 temperature=temperature,
                 timeout=60.0,
             )
-            return result.text
+            # hermes_sdk returns the reply text; older host shims returned an object.
+            return reply if isinstance(reply, str) else reply.text
         except Exception as exc:  # noqa: BLE001
             if attempt < len(RETRY_DELAYS_SEC) and _is_rate_limited(exc):
                 time.sleep(RETRY_DELAYS_SEC[attempt])
@@ -381,7 +422,7 @@ def _oneshot(instructions: str, user_input: str, task: str, max_tokens: int, tem
             raise
 
 
-def _repair(text: str) -> str:
+def _repair(text: str, services=None) -> str:
     """One stateless proofreading pass. Masks @chips during proofreading and
     returns *text* unchanged when the model's answer drifts past the budget or
     drops a machine token."""
@@ -399,6 +440,7 @@ def _repair(text: str) -> str:
             task="prompt_repair",
             max_tokens=min(8192, int(len(masked) * 1.6 + 0.999) + 256),
             temperature=0.0,
+            services=services,
         )
     )
     out = _unmask_protected_tokens(cleaned_masked, mapping) if mapping else cleaned_masked
@@ -412,7 +454,7 @@ def _repair(text: str) -> str:
     return out
 
 
-def _enhance(text: str) -> str:
+def _enhance(text: str, services=None) -> str:
     cap = _output_cap_for(len(text))
     blocks = [SYSTEM_TEMPLATE]
     has_chips = bool(_CHIP_TOKEN_RE.search(text))
@@ -427,16 +469,22 @@ def _enhance(text: str) -> str:
     else:
         blocks.append(f"【输出上限】不超过 {cap} 字符（本次按输入长度自适应，只是天花板）。")
     out = _clean_enhance(
-        _oneshot("\n\n".join(blocks), text, task="prompt_enhancement", max_tokens=_max_tokens_for(cap))
+        _oneshot(
+            "\n\n".join(blocks),
+            text,
+            task="prompt_enhancement",
+            max_tokens=_max_tokens_for(cap),
+            services=services,
+        )
     )
     if not out.strip():
-        raise RuntimeError(t("enhance.err.empty"))
+        raise RuntimeError(_t(services, "enhance.err.empty"))
     if not _enhance_tokens_ok(text, out):
-        raise RuntimeError(t("enhance.err.chip_lost"))
+        raise RuntimeError(_t(services, "enhance.err.chip_lost"))
     return out
 
 
-def run_pipeline(text: str, mode: str = "both") -> str:
+def run_pipeline(text: str, mode: str = "both", *, services=None) -> str:
     """Shared execution pipeline for /enhance and POST /enhance.
 
     In both/copy modes, repair is best-effort (non-fatal errors degrade to
@@ -448,19 +496,19 @@ def run_pipeline(text: str, mode: str = "both") -> str:
         should_repair = mode == "fix" or _prose_length_without_chips(current) >= REPAIR_MIN_PROSE_CHARS
         if should_repair:
             try:
-                current = _repair(current)
+                current = _repair(current, services=services)
             except Exception as exc:  # noqa: BLE001
                 if mode == "fix" or _is_hard_quota_or_fatal(exc):
                     raise
     if mode != "fix":
-        current = _enhance(current)
+        current = _enhance(current, services=services)
     return current
 
 
-def _handle(raw_args: str, session_id: str = "", **_: object) -> Optional[str]:
+def _handle(raw_args: str, services=None) -> Optional[str]:
     args = (raw_args or "").strip()
     if not args or args.lower().split()[0] in {"help", "-h", "--help"}:
-        return t(HELP_KEY)
+        return _t(services, HELP_KEY)
 
     mode = "both"
     first, _, rest = args.partition(" ")
@@ -468,14 +516,24 @@ def _handle(raw_args: str, session_id: str = "", **_: object) -> Optional[str]:
         mode, args = first.lower(), rest.strip()
 
     if not args:
-        return t(HELP_KEY)
+        return _t(services, HELP_KEY)
     if len(args) > MAX_INPUT_CHARS:
-        return t("enhance.err.too_long", count=len(args), max=MAX_INPUT_CHARS)
+        return _t(services, "enhance.err.too_long", count=len(args), max=MAX_INPUT_CHARS)
 
     try:
-        text = run_pipeline(args, mode)
+        text = run_pipeline(args, mode, services=services)
         # copy: a fenced block, for clients that put a copy button on code blocks
         # (the plain answer has none, and a phone cannot select inside a bubble).
         return f"```\n{text}\n```" if mode == "copy" else text
     except Exception as exc:  # noqa: BLE001 — surfaced to the chat as the command's answer
-        return t("enhance.fail", detail=_format_error_detail(exc))
+        return _t(services, "enhance.fail", detail=_format_error_detail(exc))
+
+
+@plugin.command(
+    "enhance",
+    description="Rewrite a draft into a structured prompt (repair typos first). Works from any client.",
+    args_hint="<draft>",
+)
+def enhance_command(ctx: CommandContext, raw_args: str) -> Optional[str]:
+    """Host-side /enhance (mobile app / Telegram / TUI) — same pipeline as the HTTP door."""
+    return _handle(raw_args, services=ctx.services)

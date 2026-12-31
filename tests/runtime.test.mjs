@@ -126,8 +126,8 @@ test('T1: 旧裸记录 {provider,model} 视为启用，半条记录丢弃', () =
 test('T2: 固定值整条落盘，取消固定后清空记录', () => {
   const storage = fakeStorage()
   T.setStorage(storage)
-  T.setPinnedModel({ enabled: true, provider: 'magpie', model: 'm1' })
-  assert.deepEqual(JSON.parse(storage.data['enhanceModel']), { enabled: true, provider: 'magpie', model: 'm1' })
+  T.setPinnedModel({ enabled: true, provider: 'demo-gateway', model: 'm1' })
+  assert.deepEqual(JSON.parse(storage.data['enhanceModel']), { enabled: true, provider: 'demo-gateway', model: 'm1' })
   T.setPinnedModel({ enabled: false, provider: '', model: '' })
   assert.deepEqual(JSON.parse(storage.data['enhanceModel']), { enabled: false, provider: '', model: '' })
 })
@@ -136,10 +136,10 @@ await testAsync('T3: 选模型写的是 auxiliary 配置（两个任务一起写
   const calls = []
   T.setRest(async (path, opts) => { calls.push({ path, opts }); return { ok: true } })
   T.setKeepLocalOnly(false)
-  const ok = await T.saveModel('magpie', 'm1')
+  const ok = await T.saveModel('demo-gateway', 'm1')
   assert.equal(ok, true)
   assert.equal(calls[0].path, '/model')
-  assert.deepEqual(calls[0].opts.body, { provider: 'magpie', model: 'm1' })
+  assert.deepEqual(calls[0].opts.body, { provider: 'demo-gateway', model: 'm1' })
   assert.equal(T.getPinned().model, 'm1', '显示层同步记录')
 })
 
@@ -147,7 +147,7 @@ await testAsync('T4: 写配置失败 → 回滚显示（不留假承诺）', asy
   T.setRest(async () => { throw new Error('backend half missing') })
   T.setKeepLocalOnly(false)
   T.setPinnedModel({ enabled: false, provider: '', model: '' })
-  const ok = await T.saveModel('magpie', 'm1')
+  const ok = await T.saveModel('demo-gateway', 'm1')
   assert.equal(ok, false)
   assert.equal(T.getPinned().enabled, false, '失败后不得显示为已固定')
   T.setRest(null)
@@ -611,11 +611,11 @@ test('T32: enhanceTokensOk 对 /skill 做边界匹配且校验重复 @chip 计�
 
 test('T33: 名词表提取中文引号专有名词并跳过代码块噪声', () => {
   const msgs = [
-    { role: 'user', text: '把「宝藏彬少」和《深度工作》的笔记同步到「飞书工作台」' },
+    { role: 'user', text: '把「云杉计划」和《深度工作》的笔记同步到「飞书工作台」' },
     { role: 'user', text: '```js\nconst noiseIdentifierOne = fooBarBazQux;\n```' }
   ]
   const terms = T.extractGlossary(msgs)
-  assert.ok(terms.includes('宝藏彬少'), '提取中文直角引号专有名词')
+  assert.ok(terms.includes('云杉计划'), '提取中文直角引号专有名词')
   assert.ok(terms.includes('深度工作'), '提取中文书名号专有名词')
   assert.ok(terms.includes('飞书工作台'), '提取中文产品/项目名')
   assert.ok(!terms.includes('noiseIdentifierOne'), '代码块内部变量不挤占名额')
@@ -675,7 +675,7 @@ await testAsync('T37: readPersistedModel 同步智能体主模型与清除陈旧
   T.setPinnedModel({ enabled: true, provider: 'stale', model: 'old-m' })
   T.setRest(async () => ({
     ok: true,
-    main: { provider: 'magpie', model: 'workbuddy/glm-5.3-flash' },
+    main: { provider: 'demo-gateway', model: 'demo/chat-model' },
     tasks: {
       prompt_repair: { provider: 'auto', model: '' },
       prompt_enhancement: { provider: '', model: '' }
@@ -683,7 +683,7 @@ await testAsync('T37: readPersistedModel 同步智能体主模型与清除陈旧
   }))
   const res = await T.readPersistedModel()
   assert.equal(res.split, false)
-  assert.deepEqual(T.snapshotPin().main, { provider: 'magpie', model: 'workbuddy/glm-5.3-flash' })
+  assert.deepEqual(T.snapshotPin().main, { provider: 'demo-gateway', model: 'demo/chat-model' })
   assert.equal(T.snapshotPin().pinned.enabled, false)
   T.setRest(null)
 })
